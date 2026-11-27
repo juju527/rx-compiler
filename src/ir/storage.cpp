@@ -4,13 +4,13 @@ namespace rx::IR {
 
 StorageSlot Lowerer::createStorageSlot(SourceTypeId type) {
     if (type == semantic::unit || type == semantic::never) return StorageSlot{type};
-    return Place{type, builder().slot(storageLayout(type).storage_type)};
+    return Place{type, builder().slot(storageLayout(type).storage)};
 }
 
 Value Lowerer::loadScalar(Place place) {
     if (place.type == semantic::unit) return Value{};
     if (isAggregate(place.type)) fail("loadScalar cannot load an aggregate");
-    auto operand = builder().load(storageLayout(place.type).storage_type, place.address);
+    auto operand = builder().load(storageLayout(place.type).storage, place.address);
     if (place.type == semantic::boolean) operand = builder().convert(Opcode::Trunc, operand, I1);// i8 存储，转成 i1。
     return Value::direct(place.type, operand);
 }
@@ -59,9 +59,7 @@ Place Lowerer::materialize(const EvalResult& result) {
     if (result.isPlace()) return result.place();
     const auto& value = result.value();
     if (value.repr() == Value::Repr::StoredAggregate) return {value.type(), value.storageAddress()};
-    Place slot{value.type(), builder().slot(storageLayout(value.type()).storage_type)};
-    storeValue(slot, value);
-    return slot;
+    return {value.type(), builder().slot(storageLayout(value.type()).storage)};
 }
 
 void Lowerer::copyPlaceContents(Place destination, Place source) {

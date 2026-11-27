@@ -13,6 +13,7 @@ using std::string;
 using std::vector;
 using std::move;
 using std::vector;
+using std::function;
 
 namespace rx::IR {
 
@@ -57,7 +58,7 @@ class Lowerer : private AST::ASTvisitor<Lowerer, EvalResult> {
     friend SyntaxVisitor;
 
 public:
-    explicit Lowerer(const semantic::SemanticResult& semantic) : semantic_(semantic) {}
+    explicit Lowerer(const semantic::SemanticResult& semantic_) : semantic(semantic_) {}
     //lower.cpp
     Module run(const AST::Crate& crate);
 
@@ -112,7 +113,7 @@ private:
     void declareSourceFunctions();
     void lowerFunction(const AST::FunctionItem&);
     EvalResult lowerCallExpr(const AST::Exprnode&);
-    Value emitFunctionCall(const FunctionABI&, const std::vector<Value>&);
+    Value emitFunctionCall(const FunctionABI&, const vector<Value>&);
     void emitFunctionReturn(Value);
     FunctionABI buildFunctionABI(string, const semantic::CallableInfo&);
     Value valueFromOperand(SourceTypeId, Operand);
@@ -156,6 +157,22 @@ private:
 
     // builtins.cpp
     Value emitBuiltinCall(const semantic::CallableInfo&, const vector<Value>&);
+
+    // runtime.cpp:
+    void emitRuntimeSupport();
+    string ensureRuntimeFunction(RuntimeOp, SourceTypeId);
+    
+    void emitCloneCall(SourceTypeId, Operand destination, Operand source);
+    Operand emitEqualityCall(SourceTypeId, Operand left, Operand right);
+    
+    void emitCloneBody(SourceTypeId);
+    void emitEqualityBody(SourceTypeId);
+    void emitVecPushBody(SourceTypeId);
+    void emitVecRemoveBody(SourceTypeId);
+    void emitRuntimeDefinition(RuntimeOp, SourceTypeId);
+    void emitPendingRuntimeDefinitions();
+    
+    
 };
 
 //lower.cpp

@@ -1,6 +1,10 @@
 #include "ir.hpp"
+#include <iomanip>
+#include <stdexcept>
 
 using std::to_string;
+using std::logic_error;
+using std::runtime_error;
 
 namespace rx::IR {
 

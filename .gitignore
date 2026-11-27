@@ -17,3 +17,9 @@ request.md
 Rx Compiler Specification.pdf
 .DS_Store
 .vscode/
+
+# Compilation database
+compile_commands.json
+
+# clangd index cache
+.cache/clangd/

@@ -85,3 +85,4 @@ EvalResult Lowerer::lowerPlaceExpr(const Exprnode& node) {
     if (result.type() != metadata.type) fail("place final source type mismatch");
     return result;
 }
+}

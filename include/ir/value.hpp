@@ -46,8 +46,8 @@ public:
         return Value(Repr::Direct, type, operand);
     }
 
-    Repr repr() const { return repr; }
-    SourceTypeId type() const { return type; }
+    Repr repr() const { return repr_; }
+    SourceTypeId type() const { return type_; }
     Operand directOperand() const {
         require(Repr::Direct);
         return operand;
@@ -57,18 +57,18 @@ public:
         return operand;
     }
     Operand abiOperand() const {
-        if (repr == Repr::Unit) throw logic_error("Unit has no ABI operand");
+        if (repr_ == Repr::Unit) throw logic_error("Unit has no ABI operand");
         return operand;
     }
 
 private:
     friend class Lowerer;
 
-    Repr repr = Repr::Unit;
-    SourceTypeId type = semantic::unit;
+    Repr repr_ = Repr::Unit;
+    SourceTypeId type_ = semantic::unit;
     Operand operand;
 
-    Value(Repr repr, SourceTypeId type, Operand operand): repr_(repr), type_(type), operand_(operand) {}
+    Value(Repr repr, SourceTypeId type, Operand operand): repr_(repr), type_(type), operand(operand) {}
 
     static Value fromAggregateStorage(SourceTypeId type, Operand address) {
         if (type == semantic::unit || type == semantic::never || address.type != Ptr) throw logic_error("invalid stored aggregate value");
@@ -92,7 +92,7 @@ public:
     bool normal() const { return !std::holds_alternative<Terminated>(payload); }
     bool isPlace() const { return std::holds_alternative<Place>(payload); }
     SourceTypeId type() const {
-        if (!normal()) return sem::never;
+        if (!normal()) return semantic::never;
         return isPlace() ? place().type : value().type();
     }
     const Place& place() const { return std::get<Place>(payload); }
