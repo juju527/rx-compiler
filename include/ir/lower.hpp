@@ -4,6 +4,7 @@
 #include "semantic.hpp"
 #include "ir.hpp"
 #include "value.hpp"
+#include <functional>
 
 using std::map;
 using std::optional;
@@ -11,6 +12,7 @@ using std::pair;
 using std::string;
 using std::vector;
 using std::move;
+using std::vector;
 
 namespace rx::IR {
 
@@ -139,12 +141,21 @@ private:
     Place dereference(const EvalResult&);
     EvalResult lowerPlaceExpr(const AST::Exprnode&);
 
-    // expressions.cpp: entrypoints, statements, operators and constructors.
+    // expressions.cpp
     EvalResult lowerExpr(const AST::Exprnode&);
     EvalResult lowerExprCore(const AST::Exprnode&);
     EvalResult lowerStatement(const AST::Stmtnode&);
     EvalResult lowerAggregateExpr(const AST::Exprnode&);
     Operand emitScalarBinaryOp(AST::BinaryOp, SourceTypeId, Operand, Operand);
+
+    //control.cpp
+    EvalResult lowerLoopExpr(const AST::Exprnode&);
+    EvalResult lowerShortCircuitExpr(const AST::BinaryExpr&);
+    EvalResult lowerJumpExpr(const AST::Exprnode&);
+    void emitIndexLoop(Operand length, const function<void(Operand)>& body);
+
+    // builtins.cpp
+    Value emitBuiltinCall(const semantic::CallableInfo&, const vector<Value>&);
 };
 
 //lower.cpp
