@@ -136,6 +136,149 @@ void Lowerer::emitCloneBody(SourceTypeId type) {
     return ;
 }
 
+void Lowerer::emitEqualityBody(SourceTypeId type) {
+    auto left = builder().parameter(0);
+    auto right = builder().parameter(1);
+    const auto description = sourceType(type);
+    Place left_place{type, left};
+    Place right_place{type, right};
+    
+    if (description.kind == semantic::TypeKind::Unit) {builder().ret(constant(I1, 1));return ;}
+    
+    if (semantic::Types::scalar(type)) {
+        auto left_value = loadScalar(left_place);
+        auto right_value = loadScalar(right_place);
+        builder().ret(builder().compare(Predicate::EQ, left_value.directOperand(), right_value.directOperand()));
+        return ;
+    }
+
+    if (description.kind == semantic::TypeKind::Reference || description.kind == semantic::TypeKind::Box) {
+        auto left_target = builder().load(Ptr, left);
+        auto right_target = builder().load(Ptr, right);
+        builder().ret(emitEqualityCall(description.element, left_target, right_target));
+        return;
+    }
+
+    auto reject = builder().block();
+    auto require_equal = [&](Operand condition) {
+        auto next = builder().block();
+        builder().branch(condition, next, reject);
+        builder().setBlock(next);
+    };
+    if (description.kind == semantic::TypeKind::Struct) {
+        const auto& fields = semantic.structs.at(description.declaration).fields;
+        for (size_t i = 0; i < fields.size(); i++) {
+            auto left_field = projectField(left_place, i);
+            auto right_field = projectField(right_place, i);
+            require_equal(emitEqualityCall(fields[i].type, left_field.address, right_field.address));
+        }
+    }
+    else if (description.kind == semantic::TypeKind::Array || description.kind == semantic::TypeKind::Vec) {
+        Operand length;
+        if (description.kind == semantic::TypeKind::Array) length = constant(I32, description.length);
+        else {
+            length = builder().load(I32, vecFieldAddress(left_place, VecField::Length));
+            auto right_length = builder().load(I32, vecFieldAddress(right_place, VecField::Length));
+            require_equal(builder().compare(Predicate::EQ, length, right_length));
+        }
+        emitIndexLoop(length, [&](Operand index) {
+            auto left_element = projectElement(left_place, index);
+            auto right_element = projectElement(right_place, index);
+            require_equal(emitEqualityCall(description.element, left_element.address, right_element.address));
+        });
+    }
+    else fail("unsupported equality type");
+    
+    builder().ret(constant(I1, 1));
+    builder().setBlock(reject);
+    builder().ret(constant(I1, 0));
+    return ;
+}
+
+// 倍增扩容的 Vec。
+void Lowerer::emitVecPushBody(SourceTypeId type) {
+    Place vector{type, builder().parameter(0)};
+    auto input = builder().parameter(1);
+    auto element_type = sourceType(type).element;
+    auto data_slot = vecFieldAddress(vector, VecField::Data);
+    auto length_slot = vecFieldAddress(vector, VecField::Length);
+    auto capacity_slot = vecFieldAddress(vector, VecField::Capacity);
+
+    auto length = builder().load(I32, length_slot);
+    auto capacity = builder().load(I32, capacity_slot);
+    auto grow = builder().block();
+    auto ready = builder().block();
+    builder().branch(builder().compare(Predicate::EQ, length, capacity), grow, ready);
+
+    builder().setBlock(grow);
+    auto new_capacity_slot = builder().slot(I32);
+    auto empty = builder().block();
+    auto full = builder().block();
+    auto allocate = builder().block();
+    builder().branch(builder().compare(Predicate::EQ, capacity, constant(I32, 0)), empty, full);
+    
+    builder().setBlock(empty);
+    builder().store(constant(I32, 4), new_capacity_slot);
+    builder().jump(allocate);
+    
+    builder().setBlock(full);
+    builder().store(builder().binary(Opcode::Mul, capacity, constant(I32, 2)), new_capacity_slot);
+    builder().jump(allocate);
+
+    builder().setBlock(allocate);
+    auto new_capacity = builder().load(I32, new_capacity_slot);
+    auto bytes = builder().binary(Opcode::Mul, new_capacity, constant(I32, storageLayout(element_type).size));
+    auto data = builder().call("malloc", {bytes});
+    auto transfer = builder().block();
+    auto install = builder().block();
+    builder().branch(builder().compare(Predicate::NE, length, constant(I32, 0)), transfer, install);
+    
+    builder().setBlock(transfer);
+    auto old_data = builder().load(Ptr, data_slot);
+    auto used_bytes = builder().binary(Opcode::Mul, length, constant(I32, storageLayout(element_type).size));
+    builder().call("memmove", {data, old_data, used_bytes});
+    builder().jump(install);
+
+    builder().setBlock(install);
+    builder().store(data, data_slot);
+    builder().store(new_capacity, capacity_slot);
+    builder().jump(ready);
+
+    builder().setBlock(ready);
+    copyPlaceContents(projectElement(vector, length), Place{element_type, input});
+    builder().store(builder().binary(Opcode::Add, length, constant(I32, 1)), length_slot);
+    builder().ret();
+    return ;
+}
+
+void Lowerer::emitVecRemoveBody(SourceTypeId type) {
+    auto output = builder().parameter(0);
+    Place vector{type, builder().parameter(1)};
+    auto index = builder().parameter(2);
+    auto element_type = sourceType(type).element;
+    auto length_slot = vecFieldAddress(vector, VecField::Length);
+    auto length = builder().load(I32, length_slot);
+    auto removed = projectElement(vector, index);
+
+    copyPlaceContents(Place{element_type, output}, removed);
+    auto next = builder().binary(Opcode::Add, index, constant(I32, 1));
+    auto remaining = builder().binary(Opcode::Sub, length, next);
+    auto shift = builder().block();
+    auto done = builder().block();
+    builder().branch(builder().compare(Predicate::NE, remaining, constant(I32, 0)), shift, done);
+
+    builder().setBlock(shift);
+    auto source = projectElement(vector, next);
+    auto bytes = builder().binary(Opcode::Mul, remaining, constant(I32, storageLayout(element_type).size));
+    builder().call("memmove", {removed.address, source.address, bytes});
+    builder().jump(done);
+    
+    builder().setBlock(done);
+    builder().store(builder().binary(Opcode::Sub, length, constant(I32, 1)), length_slot);
+    builder().ret();
+    return ;
+}
+
 void Lowerer::emitRuntimeDefinition(RuntimeOp operation, SourceTypeId type) {
     const auto& name = runtime_symbols.at({operation, type});
     beginFunction(module.functions.at(name), operation == RuntimeOp::Equal ? semantic::boolean : semantic::unit);

@@ -93,7 +93,7 @@ EvalResult Lowerer::lowerLoopExpr(const Exprnode& node) {
     auto body_result = lowerExpr(*loop.body);
     if (body_result.normal()) builder().jump(body);
 
-    auto incoming_breaks = context().loops.at(node.id).break_edge_count;
+    auto incoming_breaks = context().loops.at(node.id).breaks;
     context().loops.erase(node.id);
     builder().setBlock(exit);
     if (!incoming_breaks) {
@@ -120,11 +120,11 @@ EvalResult Lowerer::lowerJumpExpr(const Exprnode& node) {
         if (result.normal()) {
             auto& loop = context().loops.at(target);
             storeValue(loop.result_slot, snapshot(result));
-            builder().jump(loop.exit_block);
-            loop.break_edge_count++;
+            builder().jump(loop.exit);
+            loop.breaks++;
         }
     }
-    else builder().jump(context().loops.at(target).continue_block);
+    else builder().jump(context().loops.at(target).next);
     return EvalResult::terminated();
 }
 

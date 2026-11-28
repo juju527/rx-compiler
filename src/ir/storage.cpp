@@ -59,7 +59,9 @@ Place Lowerer::materialize(const EvalResult& result) {
     if (result.isPlace()) return result.place();
     const auto& value = result.value();
     if (value.repr() == Value::Repr::StoredAggregate) return {value.type(), value.storageAddress()};
-    return {value.type(), builder().slot(storageLayout(value.type()).storage)};
+    Place slot{value.type(), builder().slot(storageLayout(value.type()).storage)};
+    storeValue(slot, value);
+    return slot;
 }
 
 void Lowerer::copyPlaceContents(Place destination, Place source) {

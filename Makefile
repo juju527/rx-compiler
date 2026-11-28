@@ -49,7 +49,11 @@ VERBOSE ?= false
 FILTER ?=
 # Optional single stage: semantic, ir, codegen, or optimization.
 STAGE ?=
-CLANG ?= clang-22
+# Use the local LLVM 22 toolchain on Apple Silicon when it is available.
+ifeq ($(shell uname -sm),Darwin arm64)
+LOCAL_CLANG := $(wildcard dev/compiler-reference/toolchain/LLVM-22.1.0-macOS-ARM64/bin/clang)
+endif
+CLANG ?= $(if $(LOCAL_CLANG),$(abspath $(LOCAL_CLANG)),clang-22)
 COMPILE_TIMEOUT ?= 30
 RUN_TIMEOUT ?= 10
 
@@ -63,7 +67,6 @@ export FILTER STAGE CLANG COMPILE_TIMEOUT RUN_TIMEOUT VERBOSE
 
 .PHONY: build ir compdb compile_commands.json generate run clean test
 
-# The judge uses the frontend while the IR implementation is in progress.
 build: $(COMPILER)
 ir: $(IR_COMPILER)
 
@@ -94,8 +97,7 @@ generate: grammar/Lexer.g4 grammar/Parser.g4
 	    $(GRAMMAR_COPY_DIR)/RxParser.g4
 	cp $(ANTLR_OUTPUT_DIR)/*.cpp $(ANTLR_OUTPUT_DIR)/*.h $(GENERATED_DIR)/
 
-$(IR_COMPILER): $(IR_OBJECTS)
-$(COMPILER) $(IR_COMPILER): $(CPP_OBJECTS) $(ANTLR_RUNTIME_LIB)
+$(COMPILER) $(IR_COMPILER): $(CPP_OBJECTS) $(IR_OBJECTS) $(ANTLR_RUNTIME_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(filter %.o,$^) $(CPP_LINK_FLAGS) $(LDLIBS) -o $@
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile

@@ -11,7 +11,7 @@ BUILD = $(MAKE) -j2 build
 SEMANTIC = ./.antlr/rx-compiler --stage semantic {source}
 
 # Configure when IR generation is implemented: write RV32 LLVM IR to {output} (.ll).
-IR =
+IR = ./.antlr/rx-compiler --stage ir {source} -o {output}
 
 # Configure when code generation is implemented: write RV32IM assembly to {output} (.s).
 CODEGEN =

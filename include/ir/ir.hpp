@@ -127,7 +127,7 @@ public:
     Operand emit(Instruction instruction, TypeId result = Void);// 生成一条指令。
     
     // 构造对应操作。
-    Operand parameter(size_t i) const;
+    Operand parameter(size_t index) const;
     Operand slot(TypeId storage);
     Operand load(TypeId type, Operand address);
     void store(Operand value, Operand address);

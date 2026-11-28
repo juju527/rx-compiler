@@ -6,7 +6,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  semantic:
     name: Semantic
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -36,5 +36,42 @@ jobs:
       - name: Run Semantic tests from standalone judge config
         run: |
           make -f tests/custom/oj/Makefile test STAGE=semantic FILTER=official:semantic \
+            CXX=g++ \
+            ANTLR=false
+
+  ir:
+    name: IR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies and Clang 22
+        run: |
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+          sudo install -D -m 0644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang-22 libfmt-dev python3
+
+      - name: Set up xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+
+      - name: Build REIMU
+        run: |
+          sh scripts/prepare_reimu.sh
+          xmake f -y -P vendor/REIMU -m release -o target/reimu
+          xmake -y -P vendor/REIMU
+
+      - name: Run IR tests from standalone judge config
+        env:
+          CLANG: clang-22
+        run: |
+          make -f tests/custom/oj/Makefile test STAGE=ir FILTER=official:codegen \
             CXX=g++ \
             ANTLR=false

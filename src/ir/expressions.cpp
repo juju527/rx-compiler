@@ -53,8 +53,7 @@ EvalResult Lowerer::lowerExprCore(const Exprnode& node) {
     if (!builder().live()) return EvalResult::terminated();
     const auto& metadata = exprInfo(node);
     if (metadata.category == semantic::Category::Place) {
-        if (node.kind == nodeKind::PathExpr && !metadata.place) fail("place path missing");
-        if (node.kind != nodeKind::PathExpr && metadata.place) fail("place path on non-path");
+        if (node.kind == nodeKind::PathExpr && (!metadata.resolved_name || metadata.resolved_name->kind != semantic::NameKind::Local || metadata.resolved_name->id != metadata.place.root)) fail("local path identity mismatch");
         return lowerPlaceExpr(node);
     }
     if (metadata.category == semantic::Category::Callable) fail("callable is not a runtime value");

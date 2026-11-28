@@ -8,7 +8,7 @@ namespace rx::IR {
 
 using namespace AST;
 
-void fail(const string& message) {throw logic_error("IR lowering: " + message);}
+void Lowerer::fail(const string& message) {throw logic_error("IR lowering: " + message);}
 
 FunctionContext& Lowerer::context() {
     if (!function_ctx) fail("no active function");
