@@ -21,7 +21,6 @@ struct StorageLayout {
     TypeId storage;
     uint32_t size;
     uint32_t alignment;
-    vector<uint32_t> offsets;
 };
 
 struct FunctionABI {

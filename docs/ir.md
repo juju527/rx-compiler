@@ -76,11 +76,11 @@ printer.cpp：LLVM 文本
 | `include/ir/ir.hpp` | IR 类型、操作数、指令、块、函数、Module、Builder 和 writeLLVM 声明 |
 | `include/ir/value.hpp` | SourceTypeId、Place、Value、StorageSlot、NoReturn 和 EvalResult |
 | `include/ir/lower.hpp` | lower 入口、Lowerer、Visitor 重载、布局、ABI 和函数上下文 |
-| `src/ir/ir.cpp` | 类型与符号登记、Builder 和指令构造 |
+| `src/ir/ir.cpp` | 类型与符号登记、RV32 类型布局计算（`size`/`align`/`field_offsets`）、Builder 和指令构造 |
 | `src/ir/printer.cpp` | Module 到 LLVM 文本的序列化 |
 | `src/ir/lower.cpp` | 会话流程、运行时 AST 索引、函数上下文生命周期 |
 | `src/ir/functions.cpp` | 源函数 ABI、参数、调用、返回和机器 main |
-| `src/ir/layout.cpp` | 源类型到计算表示、存储类型、大小和对齐的映射 |
+| `src/ir/layout.cpp` | 源类型到计算/存储 IR 类型的映射，并读取 `IR::Type` 布局信息 |
 | `src/ir/storage.cpp` | 槽分配、标量读取、快照、结果取值、物化和表示复制 |
 | `src/ir/places.cpp` | 语义位置求值、字段/元素投影、解引用和 Vec 元数据地址 |
 | `src/ir/expressions.cpp` | 使用计划、表达式入口、语句、标量运算、赋值和聚合构造 |
@@ -122,14 +122,14 @@ void lowerAndWriteLLVM(const AST::Crate& crate,
 
 | 对象 | 建议保存的信息 |
 | --- | --- |
-| Type | kind、整数位宽、数组元素/长度、结构体名称/字段类型 |
+| Type | kind、整数位宽、数组元素/长度、结构体名称/字段类型，以及 RV32 布局（`size`、`align`、`field_offsets`） |
 | Operand | IR TypeId、kind、常量位模式或编号、全局符号 |
 | Instruction | opcode、可选 result、operands、memory_type、predicate、callee、targets |
 | BasicBlock | 普通指令序列、单独保存的可选终结指令 |
 | Signature | 返回类型、参数类型、是否可变参数 |
 | Function | 符号、签名、external/exported、allocas、blocks、next_value |
 | Global | 符号、完整字节数组、IR 类型 |
-| Module | triple、datalayout、类型表、函数表、全局数据 |
+| Module | triple、datalayout、类型表（含 `type(TypeId)` 只读查询）、函数表、全局数据 |
 
 建议预置 `Void`、`I1`、`I8`、`I32`、`Ptr` 五个 IR TypeId，再按需登记数组和命名结构体。相同元素和长度的数组类型可复用；源结构体应按声明身份命名。指针使用 LLVM 的不透明 `ptr`。
 
@@ -473,7 +473,7 @@ struct FunctionContext {
 
 ### 8.1 计算表示与内存表示
 
-建议分别提供 `valueReprType(SourceTypeId)` 和 `storageLayout(SourceTypeId)`。前者供计算和 ABI 使用，后者返回 `StorageLayout { storage_type, size, alignment }`，大小应包含尾部 padding。
+建议分别提供 `valueReprType(SourceTypeId)` 和 `storageLayout(SourceTypeId)`。前者供计算和 ABI 使用，后者返回 `StorageLayout { storage, size, alignment }`（`storage` 为目标 `IR::TypeId`），大小应包含尾部 padding。目标大小的唯一真相源统一保存在 `IR::Type` 的 `size`、`align` 与 `field_offsets` 中，由 `Module` 在构造预置类型以及调用 `Module::array` / `Module::structure` 时直接计算并持久化；`Lowerer::storageLayout` 只负责将源类型映射到对应 `IR::TypeId` 并从 `module.types.at(storage)` 读取上述布局字段，供 IR 和后续 Codegen 共用。
 
 | 源类型 | Value 形态 / 计算表示 | 存储类型 | RV32 大小 / 对齐 |
 | --- | --- | --- | --- |
@@ -493,18 +493,17 @@ Reference、Box 的布局应在指针处停止；Vec 自身布局也不展开元
 
 ### 8.2 数组和结构体布局
 
-结构体大小建议按以下步骤计算：
+数组与结构体的 RV32 大小、对齐与字段偏移统一在 `IR::Module::array` 和 `IR::Module::structure` 中按以下规则计算并写入 `IR::Type`（`size`、`align`、`field_offsets`）：
 
-1. 按声明顺序取得每个字段的 StorageLayout。
-2. 将当前大小向字段 alignment 取整，作为该字段起点。
-3. 加上字段 size，并更新结构体的最大 alignment。
-4. 最后将总大小向最大 alignment 取整。
+1. `Module::Module()` 预置 `Void(0/1)`、`I1(1/1)`、`I8(1/1)`、`I32(4/4)`、`Ptr(4/4)` 五种基础布局；`Module::array` 计算 `elem.size * length` 与 `elem.align`（如 `[0 x i8]` 得到 `size = 0, align = 1`）。
+2. `Module::structure` 按声明顺序遍历字段 `IR::TypeId`：将当前大小向字段 `member.align` 取整，记入 `field_offsets[i]`，加上 `member.size`，并更新结构体的最大 `align`；空结构体 `{}` 得到 `size = 0, align = 1, field_offsets = {}`。
+3. 最后将结构体总大小向最大 `align` 取整（尾部 padding）。
 
-例如 `{ bool, i32, bool }` 应得到偏移 0、4、8，大小 12、对齐 4。数组元素步长应使用包含尾部 padding 的大小，所以该结构体组成数组时步长为 12。
+例如 `{ bool, i32, bool }`（映射为 `{ i8, i32, i8 }`）应得到偏移 `field_offsets = {0, 4, 8}`，大小 12、对齐 4。数组元素步长使用包含尾部 padding 的 `elem.size`，所以该结构体组成数组时步长为 12。
 
-LLVM 命名结构体应使用普通、非 packed 的字段序列，与上述目标布局一致。字段求址可直接使用结构体 GEP 的声明下标，不必额外维护一份供寻址使用的字段偏移表。布局计算出的 size 主要供分配和表示复制使用。
+`Lowerer::storageLayout` 按声明顺序先把各源字段映射为对应的 `IR::TypeId`，再调用 `module.structure` / `module.array` 登记并读取已算好的 `size` 与 `align`。LLVM 命名结构体使用普通、非 packed 的字段序列，与上述目标布局一致；在 IR 中字段求址使用结构体 GEP 的声明下标，而由 `IR::Type::field_offsets` 持久化保存的字节偏移表则同时供后续 Codegen 阶段在降级 `GEP` 与 `Alloca` 时直接复用，避免在中后端重复维护两份布局公式。
 
-大小计算可用较宽的宿主无符号整数保存中间结果，再确认可表示为目标的 32 位字节数。最终 Module 中的类型、GEP 和 malloc 长度应全部遵循同一目标约定。
+大小计算在 `Module` 内使用较宽的宿主无符号整数 `uint64_t` 保存中间结果，并检查是否可表示为目标的 32 位字节数。最终 Module 中的类型、GEP、`Alloca` 和 malloc 长度全部遵循这一套同源布局约定。
 
 ### 8.3 按需布局
 

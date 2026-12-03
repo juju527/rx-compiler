@@ -1,31 +1,57 @@
 #include "ir.hpp"
 
+#include <algorithm>
+
 using std::move;
 using std::optional;
 using std::set;
 using std::string;
 using std::vector;
 using std::logic_error;
+using std::max;
 
 namespace rx::IR {
+
+// Layout 相关辅助函数。
+uint32_t checked_size(uint64_t size) {
+    if (size > UINT32_MAX) throw logic_error("size overflow");
+    return uint32_t(size);
+}
+uint32_t aligned_size(uint64_t size, uint32_t alignment) {return checked_size((size + alignment - 1) / alignment * alignment);}
 
 Operand constant(TypeId type, uint32_t bits) {return {type, OperandKind::Constant, bits, {}}; }
 Operand global(string symbol) { return {Ptr, OperandKind::Global, 0, move(symbol)}; }
 
-Module::Module(): types{{TypeKind::Void}, {TypeKind::Integer, 1}, {TypeKind::Integer, 8}, {TypeKind::Integer, 32}, {TypeKind::Pointer}} {}
+Module::Module(): types{{.kind = TypeKind::Void, .size = 0, .align = 1}, {.kind = TypeKind::Integer, .bits = 1, .size = 1, .align = 1}, {.kind = TypeKind::Integer, .bits = 8, .size = 1, .align = 1}, {.kind = TypeKind::Integer, .bits = 32, .size = 4, .align = 4}, {.kind = TypeKind::Pointer, .size = 4, .align = 4}} {}
 TypeId Module::array(TypeId element, uint32_t length) {
     for (size_t i = 5; i < types.size(); i++) {
         const auto& type = types[i];
         if (type.kind == TypeKind::Array && type.element == element && type.length == length) return i;
     }
-    types.push_back({TypeKind::Array, 0, element, length});
+    const auto elem = types.at(element);
+    if (elem.kind == TypeKind::Void) throw logic_error("array of void");
+    auto size =checked_size(uint64_t(elem.size)*length);
+    auto align = elem.align;
+    types.push_back({.kind = TypeKind::Array, .element = element, .length = length, .size = size, .align = align});
     return types.size() - 1;
 }
 TypeId Module::structure(string name, vector<TypeId> fields) {
     for (const auto& type : types)
         if (type.kind == TypeKind::Struct && type.name == name)
             throw logic_error("duplicate type " + name);
-    types.push_back({TypeKind::Struct, 0, Void, 0, move(name), move(fields)});
+    uint32_t size = 0, align = 1;
+    vector<uint32_t> offsets;
+    offsets.reserve(fields.size());
+    for (const auto& field : fields) {
+        const auto& member = types.at(field);
+        if(member.kind == TypeKind::Void) throw logic_error("struct field of void");
+        size = aligned_size(uint64_t(size), member.align);
+        offsets.push_back(size);
+        size = checked_size(uint64_t(size) + member.size);
+        align = max(align, member.align);
+    }
+    size = aligned_size(uint64_t(size), align);
+    types.push_back({TypeKind::Struct, 0, Void, 0, move(name), move(fields), size, align, move(offsets)});
     return types.size() - 1;
 }
 Function& Module::declare(string name, Signature signature, bool external) {

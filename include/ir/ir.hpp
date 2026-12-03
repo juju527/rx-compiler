@@ -32,6 +32,11 @@ struct Type {
     //Struct
     string name;
     vector<TypeId> fields;
+
+    //Layout
+    uint32_t size = 0;
+    uint32_t align = 1;
+    vector<uint32_t> field_offsets;
 };
 
 enum class OperandKind { Constant, Register, Parameter, Global };
@@ -109,6 +114,8 @@ struct Module {
     TypeId array(TypeId element, uint32_t length);
     TypeId structure(string name, vector<TypeId> fields);
     Function& declare(string name, Signature signature, bool external = false);
+    // 给 Codegen 使用的辅助读口。
+    const Type& type(TypeId id) const { return types.at(id); }
 };
 
 // 构建 LLVM IR 的工具类。

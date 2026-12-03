@@ -5,7 +5,7 @@ include config.mk
 # Use the system C++ toolchain (GCC on the OJ, Clang on macOS).
 # Command-line assignments override these defaults.
 CXX ?= c++
-CXXFLAGS ?= -std=c++17 -g -O0
+CXXFLAGS ?= -std=c++20 -g -O0
 COMPILEDB ?= compiledb
 ANTLR ?= antlr
 # Optional override for an existing ANTLR 4.13.2 installation.
@@ -49,9 +49,9 @@ VERBOSE ?= false
 FILTER ?=
 # Optional single stage: semantic, ir, codegen, or optimization.
 STAGE ?=
-# Use the local LLVM 22 toolchain on Apple Silicon when it is available.
+# Use a local Homebrew LLVM toolchain on Apple Silicon when it is available.
 ifeq ($(shell uname -sm),Darwin arm64)
-LOCAL_CLANG := $(wildcard dev/compiler-reference/toolchain/LLVM-22.1.0-macOS-ARM64/bin/clang)
+LOCAL_CLANG := $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang /opt/homebrew/opt/llvm/bin/clang))
 endif
 CLANG ?= $(if $(LOCAL_CLANG),$(abspath $(LOCAL_CLANG)),clang-22)
 COMPILE_TIMEOUT ?= 30
