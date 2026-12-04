@@ -1,5 +1,7 @@
 #include "checker.hpp"
 
+#include <utility>
+
 using std::nullopt;
 
 namespace rx::semantic {
@@ -47,7 +49,7 @@ void Checker::use(const ExprInfo& info, NodeId node, TypeId target) {
             switch (step) {
             case Adjustment::Dereference:
             case Adjustment::DereferenceBox:
-                adjusted = dereference(move(adjusted), node);break;
+                adjusted = dereference(std::move(adjusted), node);break;
             case Adjustment::BorrowMutable:
             case Adjustment::ReborrowMutable:
                 requireMutable(adjusted, node);
@@ -60,7 +62,7 @@ void Checker::use(const ExprInfo& info, NodeId node, TypeId target) {
     }
     if (info.type == never) plan.mode = UseMode::Unreachable;
     else if (plan.mode == UseMode::Move && capable(info.type, Capability::Copy)) plan.mode = UseMode::Copy;
-    if (node) result.expressions.at(node).use = move(plan);
+    if (node) result.expressions.at(node).use = std::move(plan);
 }
 
 ExprInfo Checker::consume(const Exprnode& node, TypeId expected) {

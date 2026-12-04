@@ -1,6 +1,7 @@
 #include "checker.hpp"
 
-using std::move;
+#include <utility>
+
 using std::logic_error;
 
 namespace rx::semantic {
@@ -29,7 +30,7 @@ ExprInfo Checker::visit(const UnaryExpr& node, TypeId) {
     else operand = expression(*node.operand);
     if (node.op == UnaryOp::Dereference) {
         result.expressions.at(node.operand->id).use = UseInfo{operand.type, UseMode::InspectPlace, {}};
-        return dereference(move(operand), node.operand->id);
+        return dereference(std::move(operand), node.operand->id);
     }
     if (node.op == UnaryOp::BorrowShared || node.op == UnaryOp::BorrowMutable) {
         const bool mut = node.op == UnaryOp::BorrowMutable;
@@ -37,12 +38,12 @@ ExprInfo Checker::visit(const UnaryExpr& node, TypeId) {
         if (mut) requireMutable(place, node.operand->id);
         auto type = result.types.reference(operand.type, mut);
         result.expressions.at(node.operand->id).use = UseInfo{type, mut ? UseMode::BorrowMutable : UseMode::BorrowShared, {mut ? Adjustment::BorrowMutable : Adjustment::BorrowShared}};
-        return value(type, move(operand.flow));
+        return value(type, std::move(operand.flow));
     }
     auto type = scalarOperand(operand, node.id);
     if (node.op == UnaryOp::Negate && !Types::signedInteger(type)) fail(node.id, "unary minus requires a signed integer");
     use(operand, node.operand->id);
-    auto res = value(type, move(operand.flow));
+    auto res = value(type, std::move(operand.flow));
     res.operation = OperatorInfo{type, result.types[operand.type].kind == TypeKind::Reference};
     res.constant_value = constant_value;
     return res;
@@ -100,9 +101,9 @@ ExprInfo Checker::visit(const BinaryExpr& node, TypeId) {
         use(right, node.right->id);
     }
 
-    auto flow = sequence(move(left.flow), lazy ? alternatives(move(right.flow), Flow{}) : right.flow);
+    auto flow = sequence(std::move(left.flow), lazy ? alternatives(std::move(right.flow), Flow{}) : right.flow);
     auto type = equality || ordering || lazy ? boolean : operation.operand_type;
-    auto res = value(type, move(flow));
+    auto res = value(type, std::move(flow));
     res.operation = operation;
     return res;
 }
@@ -113,7 +114,7 @@ ExprInfo Checker::visit(const AssignExpr& node, TypeId) {
     result.expressions.at(node.target->id).use = UseInfo{target.type, UseMode::InspectPlace, {}};
     if (node.op == AssignOp::Assign) {
         auto rhs = consume(*node.value, target.type);
-        return value(unit, sequence(move(rhs.flow), target.flow));
+        return value(unit, sequence(std::move(rhs.flow), target.flow));
     }
     if (!Types::scalar(target.type)) fail(node.id, "compound destination must have a primitive scalar type");
     auto rhs = expression(*node.value);
@@ -133,7 +134,7 @@ ExprInfo Checker::visit(const AssignExpr& node, TypeId) {
     }
     const auto operator_info = checkBinaryOperands(operation, target, rhs, node.id);
     use(rhs, node.value->id);
-    auto res = value(unit, sequence(move(rhs.flow), target.flow));
+    auto res = value(unit, sequence(std::move(rhs.flow), target.flow));
     res.operation = operator_info;
     return res;
 }
@@ -142,7 +143,7 @@ ExprInfo Checker::visit(const CastExpr& node, TypeId) {
     auto operand = consume(*node.value);
     auto target = resolveType(*node.target_type, self_type);
     if (!Types::integer(target) || !Types::scalar(operand.type)) fail(node.id, "as supports only integer-to-integer and bool-to-integer conversions");
-    auto result = value(target, move(operand.flow));
+    auto result = value(target, std::move(operand.flow));
     result.operation = OperatorInfo{operand.type};
     return result;
 }

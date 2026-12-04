@@ -1,5 +1,7 @@
 #include "checker.hpp"
 
+#include <utility>
+
 using std::logic_error;
 using std::nullopt;
 using std::optional;
@@ -92,7 +94,7 @@ vector<CallableInfo> Checker::methods(TypeId receiver, const string& name) {
                 target.parameters = {receiver};
                 target.result = owner;
                 target.has_receiver = true;
-                res.push_back(move(target));
+                res.push_back(std::move(target));
             }
         }
     }
@@ -109,9 +111,9 @@ ExprInfo Checker::visit(const CallExpr& node, TypeId) {
     auto flow = callee.flow;
     for (size_t i = 0; i < node.arguments.size(); i++) {
         auto argument = consume(*node.arguments[i], target.parameters[i]);
-        flow = sequence(move(flow), argument.flow);
+        flow = sequence(std::move(flow), argument.flow);
     }
-    auto res = value(target.result, move(flow));
+    auto res = value(target.result, std::move(flow));
     res.call_target = target;
     return res;
 }
@@ -138,21 +140,21 @@ ExprInfo Checker::visit(const MethodCallExpr& node, TypeId) {
                 if (cand == 2) requireMutable(place, node.receiver->id);
                 auto steps = dereferences;
                 steps.push_back(cand == 1 ? Adjustment::BorrowShared : Adjustment::BorrowMutable);
-                result.expressions.at(node.receiver->id).use = UseInfo{target.parameters.front(), cand == 1 ? UseMode::BorrowShared : UseMode::BorrowMutable, move(steps)};
+                result.expressions.at(node.receiver->id).use = UseInfo{target.parameters.front(), cand == 1 ? UseMode::BorrowShared : UseMode::BorrowMutable, std::move(steps)};
             }
             if (node.arguments.size() + 1 != target.parameters.size()) fail(node.id, "wrong number of method arguments");
             auto flow = receiver.flow;
             for (size_t i = 0; i < node.arguments.size(); ++i) {
                 auto argument = consume(*node.arguments[i], target.parameters[i + 1]);
-                flow = sequence(move(flow), argument.flow);
+                flow = sequence(std::move(flow), argument.flow);
             }
-            auto result = value(target.result, move(flow));
+            auto result = value(target.result, std::move(flow));
             result.call_target = target;
             return result;
         }
         if (!canDereference(base.type)) break;
         dereferences.push_back(result.types[base.type].kind == TypeKind::Box ? Adjustment::DereferenceBox : Adjustment::Dereference);
-        base = dereference(move(base), node.receiver->id);
+        base = dereference(std::move(base), node.receiver->id);
     }
     fail(node.id, "no method '" + node.method.name);
 }

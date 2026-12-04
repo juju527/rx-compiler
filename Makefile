@@ -22,12 +22,15 @@ GENERATED_SOURCES := $(addprefix $(GENERATED_DIR)/,$(addsuffix .cpp,$(GENERATED_
 GENERATED_HEADERS := $(addprefix $(GENERATED_DIR)/,$(addsuffix .h,$(GENERATED_NAMES)))
 COMPILER := $(CPP_BUILD_DIR)/rx-compiler
 IR_COMPILER := $(CPP_BUILD_DIR)/rx-compiler-ir
+CODEGEN_COMPILER := $(CPP_BUILD_DIR)/rx-compiler-codegen
 CPP_SOURCES := src/main.cpp $(wildcard src/ast/*.cpp src/semantic/*.cpp)
 IR_SOURCES := $(wildcard src/ir/*.cpp)
+CODEGEN_SOURCES := $(wildcard src/codegen/*.cpp)
 CPP_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(CPP_SOURCES) $(GENERATED_SOURCES))
 IR_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(IR_SOURCES))
-CPP_HEADERS := $(wildcard include/ast/*.hpp include/semantic/*.hpp)
-CPP_INCLUDE_FLAGS := -Iinclude -Iinclude/ast -Iinclude/semantic -Iinclude/ir -I$(GENERATED_DIR)
+CODEGEN_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(CODEGEN_SOURCES))
+CPP_HEADERS := $(wildcard include/ast/*.hpp include/semantic/*.hpp include/ir/*.hpp include/codegen/*.hpp)
+CPP_INCLUDE_FLAGS := -Iinclude -Iinclude/ast -Iinclude/semantic -Iinclude/ir -Iinclude/codegen -I$(GENERATED_DIR)
 
 ifneq ($(strip $(ANTLR4_RUNTIME_PREFIX)),)
 CPP_INCLUDE_FLAGS += -I$(ANTLR4_RUNTIME_PREFIX)/include/antlr4-runtime
@@ -65,16 +68,17 @@ export RX_TEST_CODEGEN = $(CODEGEN)
 export RX_TEST_RUN = $(RUN)
 export FILTER STAGE CLANG COMPILE_TIMEOUT RUN_TIMEOUT VERBOSE
 
-.PHONY: build ir compdb compile_commands.json generate run clean test
+.PHONY: build ir codegen compdb compile_commands.json generate run clean test
 
 build: $(COMPILER)
 ir: $(IR_COMPILER)
+codegen: $(CODEGEN_COMPILER)
 
 # Read a full dry run so the database also covers unfinished or up-to-date sources.
 compdb: compile_commands.json
 compile_commands.json:
 	@set -e; tmpdir=$$(mktemp -d "$@.XXXXXX"); trap 'rm -rf "$$tmpdir"' 0; \
-	    "$(MAKE_COMMAND)" -Bn ir > "$$tmpdir/commands"; \
+	    "$(MAKE_COMMAND)" -Bn codegen > "$$tmpdir/commands"; \
 	    $(COMPILEDB) --full-path --parse "$$tmpdir/commands" -o "$$tmpdir/$@"; \
 	    mv -f "$$tmpdir/$@" "$@"
 
@@ -97,7 +101,7 @@ generate: grammar/Lexer.g4 grammar/Parser.g4
 	    $(GRAMMAR_COPY_DIR)/RxParser.g4
 	cp $(ANTLR_OUTPUT_DIR)/*.cpp $(ANTLR_OUTPUT_DIR)/*.h $(GENERATED_DIR)/
 
-$(COMPILER) $(IR_COMPILER): $(CPP_OBJECTS) $(IR_OBJECTS) $(ANTLR_RUNTIME_LIB)
+$(COMPILER) $(IR_COMPILER) $(CODEGEN_COMPILER): $(CPP_OBJECTS) $(IR_OBJECTS) $(CODEGEN_OBJECTS) $(ANTLR_RUNTIME_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(filter %.o,$^) $(CPP_LINK_FLAGS) $(LDLIBS) -o $@
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile
@@ -114,15 +118,15 @@ $(CPP_BUILD_DIR)/runtime/%.o: $(ANTLR_RUNTIME_DIR)/%.cpp Makefile
 	    -MMD -MP -c $< -o $@
 endif
 
--include $(CPP_OBJECTS:.o=.d) $(IR_OBJECTS:.o=.d) $(ANTLR_RUNTIME_OBJECTS:.o=.d)
+-include $(CPP_OBJECTS:.o=.d) $(IR_OBJECTS:.o=.d) $(CODEGEN_OBJECTS:.o=.d) $(ANTLR_RUNTIME_OBJECTS:.o=.d)
 
 run: build
 	@test -n "$(SOURCE)" || { echo 'Usage: make run SOURCE=path/to/file.rx' >&2; exit 2; }
 	$(COMPILER) "$(SOURCE)"
 
 clean:
-	rm -rf $(OBJECT_DIR) $(ANTLR_OUTPUT_DIR) $(GRAMMAR_COPY_DIR) $(CPP_BUILD_DIR)/runtime $(COMPILER).dSYM $(IR_COMPILER).dSYM
-	rm -f $(COMPILER) $(IR_COMPILER) $(CPP_BUILD_DIR)/libantlr4-runtime.a $(CPP_BUILD_DIR)/generated.stamp
+	rm -rf $(OBJECT_DIR) $(ANTLR_OUTPUT_DIR) $(GRAMMAR_COPY_DIR) $(CPP_BUILD_DIR)/runtime $(COMPILER).dSYM $(IR_COMPILER).dSYM $(CODEGEN_COMPILER).dSYM
+	rm -f $(COMPILER) $(IR_COMPILER) $(CODEGEN_COMPILER) $(CPP_BUILD_DIR)/libantlr4-runtime.a $(CPP_BUILD_DIR)/generated.stamp
 
 test:
 	@$(PYTHON) scripts/test.py

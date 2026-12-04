@@ -1,8 +1,9 @@
 #include "lower.hpp"
 
+#include <utility>
+
 using std::logic_error;
 using std::to_string; 
-using std::move;
 
 namespace rx::IR {
 
@@ -124,7 +125,7 @@ Module Lowerer::run(const Crate& crate) {
     for (const auto& entry : source_functions) lowerFunction(*entry.second);
     emitEntryPoint();
     emitPendingRuntimeDefinitions();
-    return move(module);
+    return std::move(module);
 }
 
 Module lower(const AST::Crate& crate, const semantic::SemanticResult& semantic) {return Lowerer(semantic).run(crate);}

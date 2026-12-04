@@ -14,7 +14,7 @@ SEMANTIC = ./.antlr/rx-compiler --stage semantic {source}
 IR = ./.antlr/rx-compiler --stage ir {source} -o {output}
 
 # Configure when code generation is implemented: write RV32IM assembly to {output} (.s).
-CODEGEN =
+CODEGEN = ./.antlr/rx-compiler --stage codegen {source} -o {output}
 
 # Required alongside IR/CODEGEN: run the assembly with the BUILD runtime in REIMU.
 RUN = xmake run -P vendor/REIMU reimu --memory=256M --stack=1M \

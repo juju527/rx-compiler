@@ -1,6 +1,6 @@
 #include "checker.hpp"
 
-using std::move;
+#include <utility>
 
 namespace rx::semantic {
 using namespace rx::AST;
@@ -28,7 +28,7 @@ SemanticResult Checker::run(const Crate& crate) {
     for (TypeId id = unit; id < result.types.size(); ++id)
         for (auto cap : {Capability::Copy, Capability::Clone, Capability::PartialEq, Capability::Eq})
             capable(id, cap);
-    return move(result);
+    return std::move(result);
 }
 
 

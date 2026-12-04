@@ -1,9 +1,10 @@
 #include "builder.hpp"
 
+#include <utility>
+
 namespace rx::AST{
 using std::make_shared;
 using std::vector;
-using std::move;
 using std::pair;
 using std::any;
 using std::get_if;
@@ -38,7 +39,7 @@ Exprnode_ptr ASTbuilder::foldBinary(RuleContext* ctx) {
         auto* terminal = dynamic_cast<Terminal*>(operator_node);
         auto op = terminal ? binaryToken(terminal): take<BinaryOp>(operator_node);
         auto operand = expr(children[i + 1]);
-        result = make_shared<BinaryExpr>(nextId(), op, move(result), move(operand));
+        result = make_shared<BinaryExpr>(nextId(), op, std::move(result), std::move(operand));
     }
     return result;
 }
@@ -49,31 +50,31 @@ Exprnode_ptr ASTbuilder::buildComparison(RuleContext* ctx) {
     if (children.size() == 1) return left;
     auto op = dynamic_cast<Terminal*>(children[1]) ? BinaryOp::Less : take<BinaryOp>(children[1]);
     auto right = expr(children[2]);
-    return make_shared<BinaryExpr>(nextId(), op, move(left), move(right));
+    return make_shared<BinaryExpr>(nextId(), op, std::move(left), std::move(right));
 }
 
 //right associative
 Exprnode_ptr ASTbuilder::applyUnary(Exprnode_ptr operand, const UnaryOperatorPlan& plan) {
     for (auto it = plan.rbegin(); it != plan.rend(); it++)
-        operand = make_shared<UnaryExpr>(nextId(), *it, move(operand));
+        operand = make_shared<UnaryExpr>(nextId(), *it, std::move(operand));
     return operand;
 }
 
 Typenode_ptr ASTbuilder::applyReference(Typenode_ptr inner, bool doubled, bool mutable_inner) {
-    inner = make_shared<RefType>(nextId(), move(inner), mutable_inner ? Mutability::Mutable : Mutability::Immutable);
-    if (doubled) inner = make_shared<RefType>(nextId(), move(inner), Mutability::Immutable);
+    inner = make_shared<RefType>(nextId(), std::move(inner), mutable_inner ? Mutability::Mutable : Mutability::Immutable);
+    if (doubled) inner = make_shared<RefType>(nextId(), std::move(inner), Mutability::Immutable);
     return inner;
 }
 
 Exprnode_ptr ASTbuilder::applySuffix(Exprnode_ptr base, PostfixPlan suffix) {
     if (auto* call = get_if<CallSuffix>(&suffix))
-        return make_shared<CallExpr>(nextId(), move(base), move(call->arguments));
+        return make_shared<CallExpr>(nextId(), std::move(base), std::move(call->arguments));
     if (auto* index = get_if<IndexSuffix>(&suffix))
-        return make_shared<IndexExpr>(nextId(), move(base), move(index->index));
+        return make_shared<IndexExpr>(nextId(), std::move(base), std::move(index->index));
     if (auto* field = get_if<FieldSuffix>(&suffix))
-        return make_shared<FieldExpr>(nextId(), move(base), move(field->field));
+        return make_shared<FieldExpr>(nextId(), std::move(base), std::move(field->field));
     auto& method = get<MethodSuffix>(suffix);
-    return make_shared<MethodCallExpr>(nextId(), move(base), move(method.method), move(method.arguments));
+    return make_shared<MethodCallExpr>(nextId(), std::move(base), std::move(method.method), std::move(method.arguments));
 }
 
 Exprnode_ptr ASTbuilder::makeInteger(const string& spelling) {
@@ -104,9 +105,9 @@ any ASTbuilder::visitCrate(RxParser::CrateContext* ctx) {
     vector<Itemnode_ptr> items;
     for (auto* child : ctx->item()) {
         auto result = take<Itemnode_ptr>(child);
-        if (result) items.push_back(move(result));
+        if (result) items.push_back(std::move(result));
     }
-    return make_shared<Crate>(nextId(), move(items));
+    return make_shared<Crate>(nextId(), std::move(items));
 }
 any ASTbuilder::visitItem(RxParser::ItemContext* ctx) {
     if (ctx->useDeclaration()) return Itemnode_ptr{};
@@ -115,7 +116,7 @@ any ASTbuilder::visitItem(RxParser::ItemContext* ctx) {
     else if (ctx->structDefinition()) result = take<Struct_ptr>(ctx->structDefinition());
     else if (ctx->constantItem()) result = take<Const_ptr>(ctx->constantItem());
     else result = take<Impl_ptr>(ctx->inherentImpl());
-    return move(result);
+    return std::move(result);
 }
 any ASTbuilder::visitUseDeclaration(RxParser::UseDeclarationContext* ctx) {return Ignored{};}
 any ASTbuilder::visitUseTree(RxParser::UseTreeContext* ctx) {return Ignored{};}
@@ -131,7 +132,7 @@ any ASTbuilder::visitFunctionDefinition(RxParser::FunctionDefinitionContext* ctx
     auto body = block(ctx->blockExpression());
     auto* generic_params = ctx->genericParams();
     bool has_lifetime = generic_params && generic_params->lifetimeParam().size() > 0;
-    return make_shared<FunctionItem>(nextId(), move(name), move(body), move(signature.parameters), move(result_type), signature.receiver, has_lifetime);
+    return make_shared<FunctionItem>(nextId(), std::move(name), std::move(body), std::move(signature.parameters), std::move(result_type), signature.receiver, has_lifetime);
 }
 any ASTbuilder::visitFunctionParameters(RxParser::FunctionParametersContext* ctx) {
     FunctionParametersResult result;
@@ -146,7 +147,7 @@ any ASTbuilder::visitSelfParam(RxParser::SelfParamContext* ctx) {
 any ASTbuilder::visitFunctionParam(RxParser::FunctionParamContext* ctx) {
     auto binding = take<Binding>(ctx->identifierBinding());
     auto annotation = type(ctx->typeRef());
-    return Parameter{move(binding), move(annotation)};
+    return Parameter{std::move(binding), std::move(annotation)};
 }
 any ASTbuilder::visitStructDefinition(RxParser::StructDefinitionContext* ctx) {
     vector<DeriveAttribute> derives;
@@ -154,12 +155,12 @@ any ASTbuilder::visitStructDefinition(RxParser::StructDefinitionContext* ctx) {
     auto name = take<Identifier>(ctx->identifier());
     vector<FieldDeclaration> fields;
     for (auto* child : ctx->structField()) fields.push_back(take<FieldDeclaration>(child));
-    return make_shared<StructItem>(nextId(), move(name), move(fields), move(derives));
+    return make_shared<StructItem>(nextId(), std::move(name), std::move(fields), std::move(derives));
 }
 any ASTbuilder::visitStructField(RxParser::StructFieldContext* ctx) {
     auto name = take<Identifier>(ctx->identifier());
     auto annotation = type(ctx->typeRef());
-    return FieldDeclaration{move(name), move(annotation)};
+    return FieldDeclaration{std::move(name), std::move(annotation)};
 }
 any ASTbuilder::visitOuterAttribute(RxParser::OuterAttributeContext* ctx) {
     DeriveAttribute result;
@@ -176,13 +177,13 @@ any ASTbuilder::visitConstantItem(RxParser::ConstantItemContext* ctx) {
     auto name = take<Identifier>(ctx->identifier());
     auto annotation = type(ctx->typeRef());
     auto value = expr(ctx->constValue());
-    return make_shared<ConstItem>(nextId(), move(name), move(annotation), move(value));
+    return make_shared<ConstItem>(nextId(), std::move(name), std::move(annotation), std::move(value));
 }
 any ASTbuilder::visitInherentImpl(RxParser::InherentImplContext* ctx) {
     auto target = type(ctx->typeRef());
     vector<AssociatedItem_ptr> items;
     for (auto* child : ctx->associatedItem()) items.push_back(take<AssociatedItem_ptr>(child));
-    return make_shared<ImplItem>(nextId(), move(target), move(items));
+    return make_shared<ImplItem>(nextId(), std::move(target), std::move(items));
 }
 any ASTbuilder::visitAssociatedItem(RxParser::AssociatedItemContext* ctx) {
     AssociatedItem_ptr result;
@@ -206,19 +207,19 @@ any ASTbuilder::visitTypeRef(RxParser::TypeRefContext* ctx) {
     }
     if (ctx->typePath()) {
         auto path = take<Path>(ctx->typePath());
-        return Typenode_ptr{make_shared<PathType>(nextId(), move(path))};
+        return Typenode_ptr{make_shared<PathType>(nextId(), std::move(path))};
     }
     if (ctx->referenceType()) return type(ctx->referenceType());
     return type(ctx->arrayType());
 }
 any ASTbuilder::visitReferenceType(RxParser::ReferenceTypeContext* ctx) {
     auto inner = type(ctx->typeRef());
-    return applyReference(move(inner), ctx->ANDAND() != nullptr, ctx->MUT() != nullptr);
+    return applyReference(std::move(inner), ctx->ANDAND() != nullptr, ctx->MUT() != nullptr);
 }
 any ASTbuilder::visitArrayType(RxParser::ArrayTypeContext* ctx) {
     auto element = type(ctx->typeRef());
     auto length = expr(ctx->constValue());
-    return Typenode_ptr{make_shared<ArrayType>(nextId(), move(element), move(length))};
+    return Typenode_ptr{make_shared<ArrayType>(nextId(), std::move(element), std::move(length))};
 }
 any ASTbuilder::visitTypePath(RxParser::TypePathContext* ctx) {
     Path result;
@@ -249,7 +250,7 @@ any ASTbuilder::visitGenericArgs(RxParser::GenericArgsContext* ctx) {
     GenericArguments result;
     for (auto* child : ctx->genericArg()) {
         auto argument = take<Typenode_ptr>(child);
-        if (argument) result.push_back(move(argument));
+        if (argument) result.push_back(std::move(argument));
     }
     return result;
 }
@@ -268,25 +269,25 @@ any ASTbuilder::visitClosedCastType(RxParser::ClosedCastTypeContext* ctx) {
     if (ctx->arrayType()) return type(ctx->arrayType());
     if (ctx->AMP() || ctx->ANDAND()) {
         auto inner = type(ctx->closedCastType());
-        return applyReference(move(inner), ctx->ANDAND() != nullptr, ctx->MUT() != nullptr);
+        return applyReference(std::move(inner), ctx->ANDAND() != nullptr, ctx->MUT() != nullptr);
     }
     Path path;
     for (auto* child : ctx->typePathSegment()) path.push_back(take<PathSegment>(child));
     auto last = take<PathSegment>(ctx->pathIdentSegment());
     last.args = take<GenericArguments>(ctx->genericArgs());
-    path.push_back(move(last));
-    return Typenode_ptr{make_shared<PathType>(nextId(), move(path))};
+    path.push_back(std::move(last));
+    return Typenode_ptr{make_shared<PathType>(nextId(), std::move(path))};
 }
 any ASTbuilder::visitConstValue(RxParser::ConstValueContext* ctx) {
     if (ctx->INTEGER_LITERAL()) return makeInteger(ctx->INTEGER_LITERAL()->getText());
     if (ctx->TRUE() || ctx->FALSE()) return Exprnode_ptr{make_shared<BoolLiteral>(nextId(), ctx->TRUE() != nullptr)};
     if (ctx->pathInExpression()) {
         auto path = take<Path>(ctx->pathInExpression());
-        return Exprnode_ptr{make_shared<PathExpr>(nextId(), move(path))};
+        return Exprnode_ptr{make_shared<PathExpr>(nextId(), std::move(path))};
     }
     if (ctx->MINUS()) {
         auto value = expr(ctx->magnitude());
-        return Exprnode_ptr{make_shared<UnaryExpr>(nextId(), UnaryOp::Negate, move(value))};
+        return Exprnode_ptr{make_shared<UnaryExpr>(nextId(), UnaryOp::Negate, std::move(value))};
     }
     return expr(ctx->constValue());
 }
@@ -294,20 +295,20 @@ any ASTbuilder::visitMagnitude(RxParser::MagnitudeContext* ctx) {
     if (ctx->INTEGER_LITERAL()) return makeInteger(ctx->INTEGER_LITERAL()->getText());
     if (ctx->pathInExpression()) {
         auto path = take<Path>(ctx->pathInExpression());
-        return Exprnode_ptr{make_shared<PathExpr>(nextId(), move(path))};
+        return Exprnode_ptr{make_shared<PathExpr>(nextId(), std::move(path))};
     }
     return expr(ctx->magnitude());
 }
 any ASTbuilder::visitIdentifierBinding(RxParser::IdentifierBindingContext* ctx) {
     auto name = take<Identifier>(ctx->identifier());
-    return Binding{move(name), ctx->MUT() ? Mutability::Mutable : Mutability::Immutable};
+    return Binding{std::move(name), ctx->MUT() ? Mutability::Mutable : Mutability::Immutable};
 }
 any ASTbuilder::visitLetStatement(RxParser::LetStatementContext* ctx) {
     auto binding = take<Binding>(ctx->identifierBinding());
     Typenode_ptr annotation;
     if (ctx->typeRef()) annotation = type(ctx->typeRef());
     auto initializer = expr(ctx->expression());
-    return Stmtnode_ptr{make_shared<LetStmt>(nextId(), move(binding), move(initializer), move(annotation))};
+    return Stmtnode_ptr{make_shared<LetStmt>(nextId(), std::move(binding), std::move(initializer), std::move(annotation))};
 }
 any ASTbuilder::visitBlockExpression(RxParser::BlockExpressionContext* ctx) {
     auto children = ctx->statement();
@@ -323,17 +324,17 @@ any ASTbuilder::visitBlockExpression(RxParser::BlockExpressionContext* ctx) {
     for (auto* child : children) statements.push_back(stmt(child));
     Exprnode_ptr tail;
     if (tail_context) tail = expr(tail_context);
-    return Block_ptr{make_shared<BlockExpr>(nextId(), move(statements), move(tail))};
+    return Block_ptr{make_shared<BlockExpr>(nextId(), std::move(statements), std::move(tail))};
 }
 any ASTbuilder::visitStatement(RxParser::StatementContext* ctx) {
     if (ctx->letStatement()) return take<Stmtnode_ptr>(ctx->letStatement());
     if (ctx->expressionWithBlock()) {
         auto value = expr(ctx->expressionWithBlock());
-        return Stmtnode_ptr{make_shared<ExprStmt>(nextId(), move(value), ctx->SEMI() != nullptr)};
+        return Stmtnode_ptr{make_shared<ExprStmt>(nextId(), std::move(value), ctx->SEMI() != nullptr)};
     }
     if (ctx->statementExpression()) {
         auto value = expr(ctx->statementExpression());
-        return Stmtnode_ptr{make_shared<ExprStmt>(nextId(), move(value), true)};
+        return Stmtnode_ptr{make_shared<ExprStmt>(nextId(), std::move(value), true)};
     }
     return Stmtnode_ptr{make_shared<EmptyStmt>(nextId())};
 }
@@ -341,11 +342,11 @@ any ASTbuilder::visitExpressionWithBlock(RxParser::ExpressionWithBlockContext* c
     if (ctx->WHILE()) {
         auto condition = expr(ctx->conditionExpression());
         auto body = block(ctx->blockExpression());
-        return Exprnode_ptr{make_shared<WhileExpr>(nextId(), move(condition), move(body))};
+        return Exprnode_ptr{make_shared<WhileExpr>(nextId(), std::move(condition), std::move(body))};
     }
     if (ctx->LOOP()) {
         auto body = block(ctx->blockExpression());
-        return Exprnode_ptr{make_shared<LoopExpr>(nextId(), move(body))};
+        return Exprnode_ptr{make_shared<LoopExpr>(nextId(), std::move(body))};
     }
     if (ctx->ifExpression()) return expr(ctx->ifExpression());
     return Exprnode_ptr{block(ctx->blockExpression())};
@@ -357,7 +358,7 @@ any ASTbuilder::visitIfExpression(RxParser::IfExpressionContext* ctx) {
     Exprnode_ptr else_branch;
     if (ctx->ifExpression()) else_branch = expr(ctx->ifExpression());
     else if (branches.size() == 2) else_branch = block(branches[1]);
-    return Exprnode_ptr{make_shared<IfExpr>(nextId(), move(condition), move(then_branch), move(else_branch))};
+    return Exprnode_ptr{make_shared<IfExpr>(nextId(), std::move(condition), std::move(then_branch), std::move(else_branch))};
 }
 any ASTbuilder::visitExpression(RxParser::ExpressionContext* ctx) {return expr(ctx->assignmentExpression());}
 any ASTbuilder::visitAssignmentExpression(RxParser::AssignmentExpressionContext* ctx) {
@@ -365,7 +366,7 @@ any ASTbuilder::visitAssignmentExpression(RxParser::AssignmentExpressionContext*
     if (!ctx->assignmentOperator()) return left;
     auto op = take<AssignOp>(ctx->assignmentOperator());
     auto right = expr(ctx->expression()); 
-    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, move(left), move(right))};
+    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, std::move(left), std::move(right))};
 }
 
 any ASTbuilder::visitLogicalOrExpression(RxParser::LogicalOrExpressionContext* ctx) {return foldBinary(ctx);}
@@ -388,7 +389,7 @@ any ASTbuilder::visitCastExpression(RxParser::CastExpressionContext* ctx) {
     auto value = expr(ctx->unaryExpression());
     for (auto* child : ctx->typeRef()) {
         auto target = type(child);
-        value = make_shared<CastExpr>(nextId(), move(value), move(target));
+        value = make_shared<CastExpr>(nextId(), std::move(value), std::move(target));
     }
     return value;
 }
@@ -396,13 +397,13 @@ any ASTbuilder::visitClosedCastExpression(RxParser::ClosedCastExpressionContext*
     if (ctx->unaryExpression()) return expr(ctx->unaryExpression());
     auto value = expr(ctx->castExpression());
     auto target = type(ctx->closedCastType());
-    return Exprnode_ptr{make_shared<CastExpr>(nextId(), move(value), move(target))};
+    return Exprnode_ptr{make_shared<CastExpr>(nextId(), std::move(value), std::move(target))};
 }
 any ASTbuilder::visitUnaryExpression(RxParser::UnaryExpressionContext* ctx) {
     if (ctx->unaryOperator()) {
         auto plan = take<UnaryOperatorPlan>(ctx->unaryOperator());
         auto operand = expr(ctx->unaryExpression());
-        return applyUnary(move(operand), plan);
+        return applyUnary(std::move(operand), plan);
     }
     return expr(ctx->postfixExpression());
 }
@@ -410,7 +411,7 @@ any ASTbuilder::visitPostfixExpression(RxParser::PostfixExpressionContext* ctx) 
     auto value = expr(ctx->primaryExpression());
     for (auto* child : ctx->postfixSuffix()) {
         auto suffix = take<PostfixPlan>(child);
-        value = applySuffix(move(value), move(suffix));
+        value = applySuffix(std::move(value), std::move(suffix));
     }
     return value;
 }
@@ -420,7 +421,7 @@ any ASTbuilder::visitConditionAssignmentExpression(RxParser::ConditionAssignment
     if (!ctx->assignmentOperator()) return left;
     auto op = take<AssignOp>(ctx->assignmentOperator());
     auto right = expr(ctx->conditionExpression());
-    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, move(left), move(right))};
+    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, std::move(left), std::move(right))};
 }
 
 any ASTbuilder::visitConditionLogicalOrExpression(RxParser::ConditionLogicalOrExpressionContext* ctx) {return foldBinary(ctx);}
@@ -443,7 +444,7 @@ any ASTbuilder::visitConditionCastExpression(RxParser::ConditionCastExpressionCo
     auto value = expr(ctx->conditionUnaryExpression());
     for (auto* child : ctx->typeRef()) {
         auto target = type(child);
-        value = make_shared<CastExpr>(nextId(), move(value), move(target));
+        value = make_shared<CastExpr>(nextId(), std::move(value), std::move(target));
     }
     return value;
 }
@@ -451,13 +452,13 @@ any ASTbuilder::visitConditionClosedCastExpression(RxParser::ConditionClosedCast
     if (ctx->conditionUnaryExpression()) return expr(ctx->conditionUnaryExpression());
     auto value = expr(ctx->conditionCastExpression());
     auto target = type(ctx->closedCastType());
-    return Exprnode_ptr{make_shared<CastExpr>(nextId(), move(value), move(target))};
+    return Exprnode_ptr{make_shared<CastExpr>(nextId(), std::move(value), std::move(target))};
 }
 any ASTbuilder::visitConditionUnaryExpression(RxParser::ConditionUnaryExpressionContext* ctx) {
     if (ctx->unaryOperator()) {
         auto plan = take<UnaryOperatorPlan>(ctx->unaryOperator());
         auto operand = expr(ctx->conditionUnaryExpression());
-        return applyUnary(move(operand), plan);
+        return applyUnary(std::move(operand), plan);
     }
     return expr(ctx->conditionPostfixExpression());
 }
@@ -465,7 +466,7 @@ any ASTbuilder::visitConditionPostfixExpression(RxParser::ConditionPostfixExpres
     auto value = expr(ctx->conditionPrimary());
     for (auto* child : ctx->postfixSuffix()) {
         auto suffix = take<PostfixPlan>(child);
-        value = applySuffix(move(value), move(suffix));
+        value = applySuffix(std::move(value), std::move(suffix));
     }
     return value;
 }
@@ -475,7 +476,7 @@ any ASTbuilder::visitConditionBreakAssignmentExpression(RxParser::ConditionBreak
     if (!ctx->assignmentOperator()) return left;
     auto op = take<AssignOp>(ctx->assignmentOperator());
     auto right = expr(ctx->conditionExpression());
-    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, move(left), move(right))};
+    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, std::move(left), std::move(right))};
 }
 any ASTbuilder::visitConditionBreakLogicalOrExpression(RxParser::ConditionBreakLogicalOrExpressionContext* ctx) {return foldBinary(ctx);}
 any ASTbuilder::visitConditionBreakLogicalAndExpression(RxParser::ConditionBreakLogicalAndExpressionContext* ctx) {return foldBinary(ctx);}
@@ -497,7 +498,7 @@ any ASTbuilder::visitConditionBreakCastExpression(RxParser::ConditionBreakCastEx
     auto value = expr(ctx->conditionBreakUnaryExpression());
     for (auto* child : ctx->typeRef()) {
         auto target = type(child);
-        value = make_shared<CastExpr>(nextId(), move(value), move(target));
+        value = make_shared<CastExpr>(nextId(), std::move(value), std::move(target));
     }
     return value;
 }
@@ -505,13 +506,13 @@ any ASTbuilder::visitConditionBreakClosedCastExpression(RxParser::ConditionBreak
     if (ctx->conditionBreakUnaryExpression()) return expr(ctx->conditionBreakUnaryExpression());
     auto value = expr(ctx->conditionBreakCastExpression());
     auto target = type(ctx->closedCastType());
-    return Exprnode_ptr{make_shared<CastExpr>(nextId(), move(value), move(target))};
+    return Exprnode_ptr{make_shared<CastExpr>(nextId(), std::move(value), std::move(target))};
 }
 any ASTbuilder::visitConditionBreakUnaryExpression(RxParser::ConditionBreakUnaryExpressionContext* ctx) {
     if (ctx->unaryOperator()) {
         auto plan = take<UnaryOperatorPlan>(ctx->unaryOperator());
         auto operand = expr(ctx->conditionUnaryExpression());
-        return applyUnary(move(operand), plan);
+        return applyUnary(std::move(operand), plan);
     }
     return expr(ctx->conditionBreakPostfixExpression());
 }
@@ -519,7 +520,7 @@ any ASTbuilder::visitConditionBreakPostfixExpression(RxParser::ConditionBreakPos
     auto value = expr(ctx->conditionPrimaryWithoutBareBlock());
     for (auto* child : ctx->postfixSuffix()) {
         auto suffix = take<PostfixPlan>(child);
-        value = applySuffix(move(value), move(suffix));
+        value = applySuffix(std::move(value), std::move(suffix));
     }
     return value;
 }
@@ -529,7 +530,7 @@ any ASTbuilder::visitStatementAssignmentExpression(RxParser::StatementAssignment
     if (!ctx->assignmentOperator()) return left;
     auto op = take<AssignOp>(ctx->assignmentOperator());
     auto right = expr(ctx->expression());
-    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, move(left), move(right))};
+    return Exprnode_ptr{make_shared<AssignExpr>(nextId(), op, std::move(left), std::move(right))};
 }
 any ASTbuilder::visitStatementLogicalOrExpression(RxParser::StatementLogicalOrExpressionContext* ctx) {return foldBinary(ctx);}
 any ASTbuilder::visitStatementLogicalAndExpression(RxParser::StatementLogicalAndExpressionContext* ctx) {return foldBinary(ctx);}
@@ -551,7 +552,7 @@ any ASTbuilder::visitStatementCastExpression(RxParser::StatementCastExpressionCo
     auto value = expr(ctx->statementUnaryExpression());
     for (auto* child : ctx->typeRef()) {
         auto target = type(child);
-        value = make_shared<CastExpr>(nextId(), move(value), move(target));
+        value = make_shared<CastExpr>(nextId(), std::move(value), std::move(target));
     }
     return value;
 }
@@ -559,13 +560,13 @@ any ASTbuilder::visitStatementClosedCastExpression(RxParser::StatementClosedCast
     if (ctx->statementUnaryExpression()) return expr(ctx->statementUnaryExpression());
     auto value = expr(ctx->statementCastExpression());
     auto target = type(ctx->closedCastType());
-    return Exprnode_ptr{make_shared<CastExpr>(nextId(), move(value), move(target))};
+    return Exprnode_ptr{make_shared<CastExpr>(nextId(), std::move(value), std::move(target))};
 }
 any ASTbuilder::visitStatementUnaryExpression(RxParser::StatementUnaryExpressionContext* ctx) {
     if (ctx->unaryOperator()) {
         auto plan = take<UnaryOperatorPlan>(ctx->unaryOperator());
         auto operand = expr(ctx->unaryExpression());
-        return applyUnary(move(operand), plan);
+        return applyUnary(std::move(operand), plan);
     }
     return expr(ctx->statementPostfixExpression());
 }
@@ -575,11 +576,11 @@ any ASTbuilder::visitStatementPostfixExpression(RxParser::StatementPostfixExpres
     else {
         value = expr(ctx->expressionWithBlock());
         auto first = take<PostfixPlan>(ctx->dotSuffix());
-        value = applySuffix(move(value), move(first));
+        value = applySuffix(std::move(value), std::move(first));
     }
     for (auto* child : ctx->postfixSuffix()) {
         auto suffix = take<PostfixPlan>(child);
-        value = applySuffix(move(value), move(suffix));
+        value = applySuffix(std::move(value), std::move(suffix));
     }
     return value;
 }
@@ -591,12 +592,12 @@ any ASTbuilder::visitNonBlockPrimary(RxParser::NonBlockPrimaryContext* ctx) {
     if (ctx->BREAK()) {
         Exprnode_ptr value;
         if (ctx->expression()) value = expr(ctx->expression());
-        return Exprnode_ptr{make_shared<BreakExpr>(nextId(), move(value))};
+        return Exprnode_ptr{make_shared<BreakExpr>(nextId(), std::move(value))};
     }
     if (ctx->RETURN()) {
         Exprnode_ptr value;
         if (ctx->expression()) value = expr(ctx->expression());
-        return Exprnode_ptr{make_shared<ReturnExpr>(nextId(), move(value))};
+        return Exprnode_ptr{make_shared<ReturnExpr>(nextId(), std::move(value))};
     }
     if (ctx->CONTINUE()) return Exprnode_ptr{make_shared<ContinueExpr>(nextId())};
     if (ctx->literalExpression()) return expr(ctx->literalExpression());
@@ -605,9 +606,9 @@ any ASTbuilder::visitNonBlockPrimary(RxParser::NonBlockPrimaryContext* ctx) {
         if (ctx->LBRACE()) {
             vector<FieldInitializer> fields;
             if (ctx->structExprFields()) fields = take<vector<FieldInitializer>>(ctx->structExprFields());
-            return Exprnode_ptr{make_shared<StructExpr>(nextId(), move(path), move(fields))};
+            return Exprnode_ptr{make_shared<StructExpr>(nextId(), std::move(path), std::move(fields))};
         }
-        return Exprnode_ptr{make_shared<PathExpr>(nextId(), move(path))};
+        return Exprnode_ptr{make_shared<PathExpr>(nextId(), std::move(path))};
     }
     if (ctx->LPAREN()) {
         if (ctx->expression()) return expr(ctx->expression());
@@ -623,28 +624,28 @@ any ASTbuilder::visitConditionPrimaryWithoutBareBlock(RxParser::ConditionPrimary
     if (ctx->BREAK()) {
         Exprnode_ptr value;
         if (ctx->conditionBreakExpression()) value = expr(ctx->conditionBreakExpression());
-        return Exprnode_ptr{make_shared<BreakExpr>(nextId(), move(value))};
+        return Exprnode_ptr{make_shared<BreakExpr>(nextId(), std::move(value))};
     }
     if (ctx->RETURN()) {
         Exprnode_ptr value;
         if (ctx->conditionExpression()) value = expr(ctx->conditionExpression());
-        return Exprnode_ptr{make_shared<ReturnExpr>(nextId(), move(value))};
+        return Exprnode_ptr{make_shared<ReturnExpr>(nextId(), std::move(value))};
     }
     if (ctx->CONTINUE()) return Exprnode_ptr{make_shared<ContinueExpr>(nextId())};
     if (ctx->WHILE()) {
         auto condition = expr(ctx->conditionExpression());
         auto body = block(ctx->blockExpression());
-        return Exprnode_ptr{make_shared<WhileExpr>(nextId(), move(condition), move(body))};
+        return Exprnode_ptr{make_shared<WhileExpr>(nextId(), std::move(condition), std::move(body))};
     }
     if (ctx->LOOP()) {
         auto body = block(ctx->blockExpression());
-        return Exprnode_ptr{make_shared<LoopExpr>(nextId(), move(body))};
+        return Exprnode_ptr{make_shared<LoopExpr>(nextId(), std::move(body))};
     }
     if (ctx->ifExpression()) return expr(ctx->ifExpression());
     if (ctx->literalExpression()) return expr(ctx->literalExpression());
     if (ctx->pathInExpression()) {
         auto path = take<Path>(ctx->pathInExpression());
-        return Exprnode_ptr{make_shared<PathExpr>(nextId(), move(path))};
+        return Exprnode_ptr{make_shared<PathExpr>(nextId(), std::move(path))};
     }
     if (ctx->LPAREN()) {
         if (ctx->expression()) return expr(ctx->expression());
@@ -664,18 +665,18 @@ any ASTbuilder::visitStructExprFields(RxParser::StructExprFieldsContext* ctx) {
 any ASTbuilder::visitStructExprField(RxParser::StructExprFieldContext* ctx) {
     auto name = take<Identifier>(ctx->identifier());
     auto value = expr(ctx->expression());
-    return FieldInitializer{move(name), move(value)};
+    return FieldInitializer{std::move(name), std::move(value)};
 }
 any ASTbuilder::visitArrayExpression(RxParser::ArrayExpressionContext* ctx) {
     auto children = ctx->expression();
     if (ctx->SEMI()) {
         auto value = expr(children.front());
         auto count = expr(ctx->constValue());
-        return Exprnode_ptr{make_shared<ArrayRepeatExpr>(nextId(), move(value), move(count))};
+        return Exprnode_ptr{make_shared<ArrayRepeatExpr>(nextId(), std::move(value), std::move(count))};
     }
     vector<Exprnode_ptr> elements;
     for (auto* child : children) elements.push_back(expr(child));
-    return Exprnode_ptr{make_shared<ArrayExpr>(nextId(), move(elements))};
+    return Exprnode_ptr{make_shared<ArrayExpr>(nextId(), std::move(elements))};
 }
 any ASTbuilder::visitPostfixSuffix(RxParser::PostfixSuffixContext* ctx) {
     if (ctx->callArguments()) return PostfixPlan{CallSuffix{take<vector<Exprnode_ptr>>(ctx->callArguments())}};
@@ -686,7 +687,7 @@ any ASTbuilder::visitDotSuffix(RxParser::DotSuffixContext* ctx) {
     if (ctx->callArguments()) {
         auto method = take<PathSegment>(ctx->pathExprSegment());
         auto arguments = take<vector<Exprnode_ptr>>(ctx->callArguments());
-        return PostfixPlan{MethodSuffix{move(method), move(arguments)}};
+        return PostfixPlan{MethodSuffix{std::move(method), std::move(arguments)}};
     }
     return PostfixPlan{FieldSuffix{take<Identifier>(ctx->identifier())}};
 }

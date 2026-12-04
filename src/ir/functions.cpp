@@ -1,8 +1,9 @@
 #include "lower.hpp"
 
+#include <utility>
+
 using std::string;
 using std::to_string;
-using std::move;
 
 namespace rx::IR {
 
@@ -13,13 +14,13 @@ void Lowerer::declareSourceFunctions() {
         if (!source_functions.count(id)) fail("semantic function absent from AST");
         auto abi = buildFunctionABI("rx.fn." + to_string(id), function.signature);
         module.declare(abi.symbol, abi.signature);
-        abis.emplace(id, move(abi));
+        abis.emplace(id, std::move(abi));
     }
     return ;
 }
 
 FunctionABI Lowerer::buildFunctionABI(string symbol, const semantic::CallableInfo& source) {
-    FunctionABI abi{move(symbol), {}, source.result, source.parameters, isAggregate(source.result)};
+    FunctionABI abi{std::move(symbol), {}, source.result, source.parameters, isAggregate(source.result)};
     abi.signature.result = abi.indirect_result ? Void : valueReprType(source.result);
     if (abi.indirect_result) abi.signature.parameters.push_back(Ptr);
     for (auto type : source.parameters)
@@ -104,7 +105,7 @@ Value Lowerer::emitFunctionCall(const FunctionABI& abi, const vector<Value>& arg
         operands.push_back(output.place().address);
     }
     for (size_t i = 0; i < arguments.size(); i++) if (arguments[i].type() != semantic::unit) operands.push_back(arguments[i].abiOperand());
-    auto result = builder().call(abi.symbol, move(operands));
+    auto result = builder().call(abi.symbol, std::move(operands));
     if (abi.indirect_result) return valueFromResultSlot(output);
     return valueFromOperand(abi.result, result);
 }

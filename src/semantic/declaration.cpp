@@ -1,6 +1,7 @@
 #include "checker.hpp"
 
 #include <functional>
+#include <utility>
 
 using std::logic_error;
 using std::nullopt;
@@ -30,7 +31,7 @@ void Checker::collect(const Crate& crate) {
         info.type = result.types.structure(s.id, s.name);
         type_names[s.name] = info.type;
         structures[s.id] = &s;
-        result.structs[s.id] = move(info);
+        result.structs[s.id] = std::move(info);
     }
 
     // 登记顶层函数和常量。
@@ -191,7 +192,7 @@ void Checker::declarations() {
         }
         signature.result = node.return_type ? resolveType(*node.return_type, self) : unit;
         if (!node.body) throw logic_error("function AST has no body");
-        result.functions[node.id] = {node.name, move(signature), {}};
+        result.functions[node.id] = {node.name, std::move(signature), {}};
     }
 }
 

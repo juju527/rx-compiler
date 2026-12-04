@@ -6,6 +6,7 @@
 #include <array>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 
 using std::size_t;
@@ -18,7 +19,6 @@ using std::set;
 using std::tie;
 using std::optional;
 using std::runtime_error;
-using std::move;
 
 namespace rx::semantic {
 
@@ -144,7 +144,7 @@ SemanticResult analyze(const AST::Crate& crate);
 
 struct Diagnostic : runtime_error {
     NodeId node;
-    Diagnostic(NodeId node, string message): runtime_error(move(message)), node(node) {}
+    Diagnostic(NodeId node, string message): runtime_error(std::move(message)), node(node) {}
 };
 
 };

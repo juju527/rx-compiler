@@ -1,8 +1,8 @@
 #include "ir.hpp"
 
 #include <algorithm>
+#include <utility>
 
-using std::move;
 using std::optional;
 using std::set;
 using std::string;
@@ -20,7 +20,7 @@ uint32_t checked_size(uint64_t size) {
 uint32_t aligned_size(uint64_t size, uint32_t alignment) {return checked_size((size + alignment - 1) / alignment * alignment);}
 
 Operand constant(TypeId type, uint32_t bits) {return {type, OperandKind::Constant, bits, {}}; }
-Operand global(string symbol) { return {Ptr, OperandKind::Global, 0, move(symbol)}; }
+Operand global(string symbol) { return {Ptr, OperandKind::Global, 0, std::move(symbol)}; }
 
 Module::Module(): types{{.kind = TypeKind::Void, .size = 0, .align = 1}, {.kind = TypeKind::Integer, .bits = 1, .size = 1, .align = 1}, {.kind = TypeKind::Integer, .bits = 8, .size = 1, .align = 1}, {.kind = TypeKind::Integer, .bits = 32, .size = 4, .align = 4}, {.kind = TypeKind::Pointer, .size = 4, .align = 4}} {}
 TypeId Module::array(TypeId element, uint32_t length) {
@@ -51,15 +51,15 @@ TypeId Module::structure(string name, vector<TypeId> fields) {
         align = max(align, member.align);
     }
     size = aligned_size(uint64_t(size), align);
-    types.push_back({TypeKind::Struct, 0, Void, 0, move(name), move(fields), size, align, move(offsets)});
+    types.push_back({TypeKind::Struct, 0, Void, 0, std::move(name), std::move(fields), size, align, std::move(offsets)});
     return types.size() - 1;
 }
 Function& Module::declare(string name, Signature signature, bool external) {
     Function function;
     function.symbol = name;
-    function.signature = move(signature);
+    function.signature = std::move(signature);
     function.external = external;
-    auto [found, inserted] = functions.emplace(name, move(function));
+    auto [found, inserted] = functions.emplace(name, std::move(function));
     if (!inserted) throw logic_error("duplicate function " + name);
     return found->second;
 }
@@ -89,8 +89,8 @@ Operand Builder::emit(Instruction instruction, TypeId type) {
     auto& block = function->blocks.at(*current);
     if (block.terminator) throw logic_error("instruction after terminator");
     const auto opcode = instruction.opcode;
-    if (opcode == Opcode::Br || opcode == Opcode::CondBr || opcode == Opcode::Ret || opcode == Opcode::Unreachable) block.terminator = move(instruction),current.reset();
-    else block.instructions.push_back(move(instruction));
+    if (opcode == Opcode::Br || opcode == Opcode::CondBr || opcode == Opcode::Ret || opcode == Opcode::Unreachable) block.terminator = std::move(instruction),current.reset();
+    else block.instructions.push_back(std::move(instruction));
     return result;
 }
 
@@ -100,20 +100,20 @@ Operand Builder::slot(TypeId storage) {
     Instruction instruction{Opcode::Alloca};
     instruction.result = address;
     instruction.memory_type = storage;
-    function->allocas.push_back(move(instruction));
+    function->allocas.push_back(std::move(instruction));
     return address;
 }
 Operand Builder::load(TypeId type, Operand address) {
     Instruction instruction{Opcode::Load};
     instruction.operands = {address};
     instruction.memory_type = type;
-    return emit(move(instruction), type);
+    return emit(std::move(instruction), type);
 }
 void Builder::store(Operand value, Operand address) {
     Instruction instruction{Opcode::Store};
     instruction.operands = {value, address};
     instruction.memory_type = value.type;
-    emit(move(instruction));
+    emit(std::move(instruction));
     return ;
 }
 Operand Builder::gep(TypeId storage, Operand address, vector<Operand> indices) {
@@ -121,48 +121,48 @@ Operand Builder::gep(TypeId storage, Operand address, vector<Operand> indices) {
     instruction.memory_type = storage;
     instruction.operands = {address};
     instruction.operands.insert(instruction.operands.end(), indices.begin(), indices.end());
-    return emit(move(instruction), Ptr);
+    return emit(std::move(instruction), Ptr);
 }
 Operand Builder::binary(Opcode opcode, Operand left, Operand right) {
     Instruction instruction{opcode};
     instruction.operands = {left, right};
-    return emit(move(instruction), left.type);
+    return emit(std::move(instruction), left.type);
 }
 Operand Builder::compare(Predicate predicate, Operand left, Operand right) {
     Instruction instruction{Opcode::ICmp};
     instruction.predicate = predicate;
     instruction.operands = {left, right};
-    return emit(move(instruction), I1);
+    return emit(std::move(instruction), I1);
 }
 // ZExt, Trunc。
 Operand Builder::convert(Opcode opcode, Operand value, TypeId type) {
     Instruction instruction{opcode};
     instruction.operands = {value};
-    return emit(move(instruction), type);
+    return emit(std::move(instruction), type);
 }
 Operand Builder::call(const string& name, vector<Operand> arguments) {
     Instruction instruction{Opcode::Call};
     instruction.callee = name;
-    instruction.operands = move(arguments);
-    return emit(move(instruction), module.functions[name].signature.result);
+    instruction.operands = std::move(arguments);
+    return emit(std::move(instruction), module.functions[name].signature.result);
 }
 void Builder::jump(BlockId target) {
     Instruction instruction{Opcode::Br};
     instruction.targets = {target};
-    emit(move(instruction));
+    emit(std::move(instruction));
     return ;
 }
 void Builder::branch(Operand condition, BlockId yes, BlockId no) {
     Instruction instruction{Opcode::CondBr};
     instruction.operands = {condition};
     instruction.targets = {yes, no};
-    emit(move(instruction));
+    emit(std::move(instruction));
     return ;
 }
 void Builder::ret(optional<Operand> value) {
     Instruction instruction{Opcode::Ret};
     if (value) instruction.operands = {*value};
-    emit(move(instruction));
+    emit(std::move(instruction));
     return ;
 }
 void Builder::unreachable() { emit(Instruction{Opcode::Unreachable}); }

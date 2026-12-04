@@ -11,8 +11,6 @@ using std::optional;
 using std::pair;
 using std::string;
 using std::vector;
-using std::move;
-using std::vector;
 using std::function;
 
 namespace rx::IR {

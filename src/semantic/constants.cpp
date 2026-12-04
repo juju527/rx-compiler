@@ -1,6 +1,7 @@
 #include "checker.hpp"
 
 #include <algorithm>
+#include <utility>
 
 using std::remove;
 
@@ -75,7 +76,7 @@ Constant Checker::constExpr(const Exprnode& node, TypeId expected, TypeId self) 
             res = integerLiteral(static_cast<const IntLiteral&>(*unary.operand), unknown, true);
             auto operand = value(res.type);
             operand.constant_value = Constant{res.type, uint32_t(0) - res.bits};
-            result.expressions[unary.operand->id] = move(operand);
+            result.expressions[unary.operand->id] = std::move(operand);
         } else {
             if (unary.operand->kind != nodeKind::PathExpr) fail(node.id, "invalid constant magnitude");
             res = constExpr(*unary.operand, unknown, self);
@@ -92,7 +93,7 @@ Constant Checker::constExpr(const Exprnode& node, TypeId expected, TypeId self) 
     info.operation = operation;
     info.resolved_name = resolved_name;
     info.constant_value = res;
-    result.expressions[node.id] = move(info);
+    result.expressions[node.id] = std::move(info);
     return res;
 }
 

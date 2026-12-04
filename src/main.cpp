@@ -4,9 +4,11 @@
 #include "builder.hpp"
 #include "checker.hpp"
 #include "lower.hpp"
+#include "codegen.hpp"
 
 #include <fstream>
 #include <iostream>
+#include <sstream>
 
 using std::string;
 
@@ -55,6 +57,19 @@ int main(int argc, char* argv[]) {
             std::ostringstream text;
             rx::IR::writeLLVM(module, text);
 
+            if (OutputFile.empty()) std::cout << text.str();
+            else {
+                std::ofstream output(OutputFile, std::ios::binary | std::ios::trunc);
+                if (!output) { std::cerr << "cannot create output file\n"; return 2; }
+                output << text.str();
+                if (!output) { std::cerr << "failed writing output file\n"; return 2; }
+            }
+            return 0;
+        }
+        if(STAGE == 3) {
+            rx::Codegen::CodegenOptions options;
+            std::ostringstream text;
+            rx::Codegen::compileAndWriteAsm(module, text, options);
             if (OutputFile.empty()) std::cout << text.str();
             else {
                 std::ofstream output(OutputFile, std::ios::binary | std::ios::trunc);

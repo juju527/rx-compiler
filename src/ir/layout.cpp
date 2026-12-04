@@ -1,5 +1,7 @@
 #include "lower.hpp"
 
+#include <utility>
+
 using std::to_string;
 
 namespace rx::IR {
@@ -44,7 +46,7 @@ StorageLayout Lowerer::storageLayout(SourceTypeId id) {
             auto member = storageLayout(field.type);
             fields.push_back(member.storage);
         }
-        storage = module.structure("rx.struct." + to_string(type.declaration), move(fields));
+        storage = module.structure("rx.struct." + to_string(type.declaration), std::move(fields));
         break;
     }
     default: fail("unknown/never has no runtime layout");

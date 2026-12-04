@@ -1,6 +1,6 @@
 #include "checker.hpp"
 
-using std::move;
+#include <utility>
 
 namespace rx::semantic {
 
@@ -15,13 +15,13 @@ Flow alternatives(Flow left, const Flow& right) {
 Flow sequence(Flow before, const Flow& after) {
     if (!before.normal) return before;
     before.normal = false;
-    return alternatives(move(before), after);
+    return alternatives(std::move(before), after);
 }
 
 ExprInfo Checker::value(TypeId type, Flow flow) const {
     ExprInfo result;
     result.type = type;
-    result.flow = move(flow);
+    result.flow = std::move(flow);
     return result;
 }
 
@@ -105,7 +105,7 @@ ExprInfo Checker::visit(const ContinueExpr& node, TypeId) {
     Flow flow;
     flow.normal = false;
     flow.continues.insert(loops.back().node);
-    auto res = value(never, move(flow));
+    auto res = value(never, std::move(flow));
     res.jump_target = loops.back().node;
     return res;
 }
@@ -117,7 +117,7 @@ ExprInfo Checker::visit(const ReturnExpr& node, TypeId) {
     Flow jump;
     jump.normal = false;
     jump.returns = true;
-    auto res = value(never, sequence(move(operand), jump));
+    auto res = value(never, sequence(std::move(operand), jump));
     res.jump_target = current_function;
     return res;
 }
@@ -149,17 +149,17 @@ ExprInfo Checker::visit(const BlockExpr& node, TypeId expected) {
     scopes.emplace_back();
     Flow flow;
     // 即使 flow.normal 已经为 false，也必须检查后续语句。
-    for (const auto& stmt : node.statements) flow = sequence(move(flow), statement(*stmt));
+    for (const auto& stmt : node.statements) flow = sequence(std::move(flow), statement(*stmt));
     TypeId type;
     if (node.tail) {
         auto tail = consume(*node.tail, expected);
         type = expected != unknown && tail.type != never ? expected : tail.type;
-        flow = sequence(move(flow), tail.flow);
+        flow = sequence(std::move(flow), tail.flow);
     }
     else type = flow.normal ? unit : never;
     scopes.pop_back();
     // 块产生新值，不能把 tail 的 place 身份泄漏到整个块。
-    return value(type, move(flow));
+    return value(type, std::move(flow));
 }
 
 ExprInfo Checker::visit(const ArrayExpr& node, TypeId expected) {
@@ -170,14 +170,14 @@ ExprInfo Checker::visit(const ArrayExpr& node, TypeId expected) {
     for (size_t i = 0; i < node.elements.size(); i++) {
         const auto& element = *node.elements[i];
         auto info = expression(element, element_expected);
-        flow = sequence(move(flow), info.flow);
-        elements.push_back({element.id, move(info)});
+        flow = sequence(std::move(flow), info.flow);
+        elements.push_back({element.id, std::move(info)});
     }
     auto element_type = merge(elements, element_expected, node.id);
     if (element_expected != unknown) element_type = element_expected;
     if (node.elements.empty() && element_type == never) element_type = unit;
     if (node.elements.size() > UINT32_MAX) fail(node.id, "array length exceeds 32-bit usize");
-    return value(result.types.array(element_type, static_cast<uint32_t>(node.elements.size())), move(flow));
+    return value(result.types.array(element_type, static_cast<uint32_t>(node.elements.size())), std::move(flow));
 }
 
 ExprInfo Checker::visit(const ArrayRepeatExpr& node, TypeId expected) {
@@ -187,7 +187,7 @@ ExprInfo Checker::visit(const ArrayRepeatExpr& node, TypeId expected) {
     auto element = consume(*node.value, element_expected);
     auto element_type = element_expected != unknown ? element_expected : element.type;
     if (count.bits > 1 && !capable(element_type, Capability::Copy)) fail(node.id, "array repetition with length greater than one requires Copy");
-    return value(result.types.array(element_type, count.bits), move(element.flow));
+    return value(result.types.array(element_type, count.bits), std::move(element.flow));
 }
 
 ExprInfo Checker::visit(const StructExpr& node, TypeId) {
@@ -205,11 +205,11 @@ ExprInfo Checker::visit(const StructExpr& node, TypeId) {
         if (!initialized.insert(found->second).second) fail(node.id, "duplicate initializer field '" + field.name + "'");
         order.push_back(found->second);
         auto info = consume(*field.value, s.fields[found->second].type);
-        flow = sequence(move(flow), info.flow);
+        flow = sequence(std::move(flow), info.flow);
     }
     if (initialized.size() != s.fields.size()) fail(node.id, "struct initializer is missing fields");
-    auto res = value(type, move(flow));
-    res.field_order = move(order);
+    auto res = value(type, std::move(flow));
+    res.field_order = std::move(order);
     return res;
 }
 
@@ -217,24 +217,24 @@ ExprInfo Checker::visit(const IfExpr& node, TypeId expected) {
     auto condition = consume(*node.condition, boolean);
     if (!node.else_branch) {
         auto then = consume(*node.then_branch, unit);
-        return value(unit, sequence(move(condition.flow), alternatives(move(then.flow), Flow{})));
+        return value(unit, sequence(std::move(condition.flow), alternatives(std::move(then.flow), Flow{})));
     }
     auto then = expression(*node.then_branch, expected);
     auto otherwise = expression(*node.else_branch, expected);
     auto type = merge({{node.then_branch->id, then}, {node.else_branch->id, otherwise}}, expected, node.id);
-    return value(type, sequence(move(condition.flow), alternatives(move(then.flow), otherwise.flow)));
+    return value(type, sequence(std::move(condition.flow), alternatives(std::move(then.flow), otherwise.flow)));
 }
 
 ExprInfo Checker::visit(const LoopExpr& node, TypeId expected) {
     loops.push_back({node.id, false, expected, {}});
     auto body = consume(*node.body, unit);
-    auto context = move(loops.back());
+    auto context = std::move(loops.back());
     loops.pop_back();
     auto type = merge(context.breaks, expected, node.id);
-    auto flow = move(body.flow);
+    auto flow = std::move(body.flow);
     flow.normal = flow.breaks.erase(node.id) != 0;
     flow.continues.erase(node.id);
-    return value(type, move(flow));
+    return value(type, std::move(flow));
 }
 
 ExprInfo Checker::visit(const WhileExpr& node, TypeId) {
@@ -246,10 +246,10 @@ ExprInfo Checker::visit(const WhileExpr& node, TypeId) {
     loops.push_back({node.id, true, unit, {}});
     auto body = consume(*node.body, unit);
     loops.pop_back();
-    auto flow = move(body.flow);
+    auto flow = std::move(body.flow);
     flow.breaks.erase(node.id);flow.continues.erase(node.id);
     flow.normal = true;
-    return value(unit, sequence(move(condition.flow), flow));
+    return value(unit, sequence(std::move(condition.flow), flow));
 }
 
 ExprInfo Checker::visit(const BreakExpr& node, TypeId) {
@@ -268,7 +268,7 @@ ExprInfo Checker::visit(const BreakExpr& node, TypeId) {
     }
     Flow jump;
     jump.normal = false;jump.breaks.insert(target);
-    auto res = value(never, sequence(move(operand.flow), jump));
+    auto res = value(never, sequence(std::move(operand.flow), jump));
     res.jump_target = target;
     return res;
 }

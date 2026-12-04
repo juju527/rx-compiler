@@ -725,3 +725,121 @@ make test STAGE=codegen FILTER=custom:codegen-smoke
 - [ ] 完成 `LinearScan` 寄存器分配（`crosses_call` 池分离、溢出槽复用、`used_callee_saved_mask` 裁剪）并全量回归通过上述 73 个程序，记录基线周期数。
 - [ ] `frame.cpp` 与 `emit.cpp` 完整合法化 `>2047` 偏移、`>2032` 栈帧与 `±4096` 分支跳板；汇编输出对 REIMU 零警告（无 `.balign`、无数字局部标签、无 `;` 注释、无空 `.rodata` 段）。
 - [ ] `src/main.cpp`、`Makefile`、`config.mk`、`.github/workflows/test.yml` 更新完成；CLI 错误退出码与原子写入测试通过；`make -f tests/custom/oj/Makefile test STAGE=codegen FILTER=official:codegen`、`STAGE=ir`、`STAGE=semantic` 与 `scripts/test_ast.py` 全部通过。
+
+## 附录 A：MOpcode 与 RV32IM 指令速查表
+
+本附录对照实际代码 [mir.hpp](../include/codegen/mir.hpp) 中的全部 **51 个 `MOpcode`** 枚举值与 [mir.cpp](../src/codegen/mir.cpp) 中的 `operandRoles`，按操作数语义分组列出 MIR 操作数顺序、最终 RV32IM / REIMU 汇编助记符、助记符英文全称及关键边界提醒。
+
+### A.1 R-type 寄存器算术 / 位运算 / 乘除
+
+- **角色信息**：`def = 0`，`uses = {1, 2}`
+- **MIR `operands`**：`[rd, rs1, rs2]`；**汇编格式**：`<op> rd, rs1, rs2`
+
+| `MOpcode` | 汇编 | 英文全称 | 语义说明 | 关键边界 / REIMU 提醒 |
+| --- | --- | --- | --- | --- |
+| `Add` | `add` | Add | `rd = rs1 + rs2`（32 位截断） | 无溢出异常 |
+| `Sub` | `sub` | Subtract | `rd = rs1 - rs2`（32 位截断） | — |
+| `Sll` | `sll` | Shift Left Logical | 逻辑左移：`rd = rs1 << rs2` | **REIMU 怪癖**：未对 `rs2` 做 `& 31`，生成前需保底 `andi 31` |
+| `Slt` | `slt` | Set Less Than | 有符号小于：`rd = ((int32)rs1 < (int32)rs2) ? 1 : 0` | 结果天然满足 `I1` 规范 `{0, 1}` |
+| `Sltu` | `sltu` | Set Less Than Unsigned | 无符号小于：`rd = ((uint32)rs1 < (uint32)rs2) ? 1 : 0` | 结果天然满足 `I1` 规范 `{0, 1}` |
+| `Xor` | `xor` | Exclusive OR | 按位异或：`rd = rs1 ^ rs2` | — |
+| `Srl` | `srl` | Shift Right Logical | 逻辑右移（高位补 0）：`rd = (uint32)rs1 >> rs2` | 同 `Sll`，需保底 `rs2 & 31` |
+| `Sra` | `sra` | Shift Right Arithmetic | 算术右移（高位补符号位）：`rd = (int32)rs1 >> rs2` | 同 `Sll`，需保底 `rs2 & 31` |
+| `Or` | `or` | Bitwise OR | 按位或：`rd = rs1 \| rs2` | — |
+| `And` | `and` | Bitwise AND | 按位与：`rd = rs1 & rs2` | — |
+| `Mul` | `mul` | Multiply | 乘法取低 32 位：`rd = rs1 * rs2` | RV32M，4 周期 |
+| `Div` | `div` | Divide (signed) | 有符号向零取整除法：`rd = (int32)rs1 / (int32)rs2` | RV32M，20 周期 |
+| `Divu` | `divu` | Divide Unsigned | 无符号除法：`rd = (uint32)rs1 / (uint32)rs2` | RV32M，20 周期 |
+| `Rem` | `rem` | Remainder (signed) | 有符号取余：`rd = (int32)rs1 % (int32)rs2` | RV32M，20 周期，余数符号同被除数 |
+| `Remu` | `remu` | Remainder Unsigned | 无符号取余：`rd = (uint32)rs1 % (uint32)rs2` | RV32M，20 周期 |
+
+### A.2 I-type 立即数算术 / 位运算 / 移位
+
+- **角色信息**：`def = 0`，`uses = {1}`
+- **MIR `operands`**：`[rd, rs1, imm]`；**汇编格式**：`<op> rd, rs1, imm`
+
+| `MOpcode` | 汇编 | 英文全称 | 语义说明 | 立即数硬限制 |
+| --- | --- | --- | --- | --- |
+| `Addi` | `addi` | Add Immediate | `rd = rs1 + imm` | `imm ∈ [-2048, +2047]`（**`+2048` 越界**） |
+| `Slti` | `slti` | Set Less Than Immediate | 有符号比较：`rd = ((int32)rs1 < imm) ? 1 : 0` | `imm ∈ [-2048, +2047]` |
+| `Sltiu` | `sltiu` | Set Less Than Immediate Unsigned | 无符号比较：`rd = ((uint32)rs1 < (uint32)sext(imm)) ? 1 : 0` | `imm ∈ [-2048, +2047]`（12 位先符号扩展再无符号比） |
+| `Xori` | `xori` | Exclusive OR Immediate | `rd = rs1 ^ imm`（`imm = 1` 常用于 `I1` 取反） | `imm ∈ [-2048, +2047]` |
+| `Ori` | `ori` | Bitwise OR Immediate | `rd = rs1 \| imm` | `imm ∈ [-2048, +2047]` |
+| `Andi` | `andi` | Bitwise AND Immediate | `rd = rs1 & imm`（`imm = 1` 截断 `I1`；`imm = 31` 掩码移位量） | `imm ∈ [-2048, +2047]` |
+| `Slli` | `slli` | Shift Left Logical Immediate | 立即数逻辑左移：`rd = rs1 << shamt` | `shamt ∈ [0, 31]` |
+| `Srli` | `srli` | Shift Right Logical Immediate | 立即数逻辑右移：`rd = (uint32)rs1 >> shamt` | `shamt ∈ [0, 31]` |
+| `Srai` | `srai` | Shift Right Arithmetic Immediate | 立即数算术右移：`rd = (int32)rs1 >> shamt` | `shamt ∈ [0, 31]` |
+
+### A.3 二操作数伪指令
+
+- **角色信息**：`def = 0`，`uses = {1}`
+- **MIR `operands`**：`[rd, rs]`；**汇编格式**：`<op> rd, rs`
+
+| `MOpcode` | 汇编 | 英文全称 | 语义说明 | 底层等价指令 |
+| --- | --- | --- | --- | --- |
+| `Mv` | `mv` | Move | 寄存器拷贝：`rd = rs` | `addi rd, rs, 0` |
+| `Seqz` | `seqz` | Set if Equal to Zero | 判零：`rd = (rs == 0) ? 1 : 0` | `sltiu rd, rs, 1` |
+| `Snez` | `snez` | Set if Not Equal to Zero | 判非零：`rd = (rs != 0) ? 1 : 0` | `sltu rd, zero, rs` |
+
+### A.4 常量 / 符号地址 / 帧读取类
+
+- **角色信息**：`def = 0`，`uses = {}`
+
+| `MOpcode` | 汇编 / 展开 | 英文全称 | MIR `operands` | 语义说明与生命周期 |
+| --- | --- | --- | --- | --- |
+| `Lui` | `lui rd, imm` | Load Upper Immediate | `[rd, imm]` | 把 20 位立即数放到高 20 位（低 12 位清零） |
+| `Li` | `li rd, imm` | Load Immediate | `[rd, imm]` | 加载任意 32 位立即数（REIMU 自动折叠为 1~2 条指令） |
+| `La` | `la rd, sym` | Load Address | `[rd, Symbol]` | 加载全局符号地址（如 `rx.rt.line`，REIMU 展开为 `lui + addi`） |
+| `AddrOfFrame` | 由 `frame.cpp` 消解 | Address of Frame slot | `[rd, FrameIndex(fi, extra_off)]` | 计算栈对象地址 `sp + frames[fi].offset + extra_off`（展开为 `mv` / `addi` / `li + add`） |
+| `LoadFrame` | 由 `frame.cpp` 消解 | Load from Frame slot | `[rd, FrameIndex(fi, extra_off)]` + `mem_bytes` | 从栈对象/溢出槽读取：`mem_bytes = 1` 展开为 `lbu`，`4` 展开为 `lw`；若 `off > 2047` 借 `t2` 算址 |
+
+### A.5 内存加载 Load
+
+- **角色信息**：`def = 0`，`uses = {1}`
+- **MIR `operands`**：**`[rd, base, imm]`**；**汇编格式**：`<op> rd, imm(base)`（注意汇编书写顺序与 MIR 相反）
+
+| `MOpcode` | 汇编 | 英文全称 | 语义说明 | 对齐与立即数限制 |
+| --- | --- | --- | --- | --- |
+| `Lb` | `lb` | Load Byte | 读 1 字节并**符号扩展**到 32 位 | 1B 对齐，`imm ∈ [-2048, +2047]` |
+| `Lbu` | `lbu` | Load Byte Unsigned | 读 1 字节并**零扩展**到 32 位（Rx `I1`/`I8` 统一用此项） | 1B 对齐，`imm ∈ [-2048, +2047]` |
+| `Lh` | `lh` | Load Halfword | 读 2 字节并符号扩展到 32 位 | **必须 2B 对齐**，`imm ∈ [-2048, +2047]` |
+| `Lhu` | `lhu` | Load Halfword Unsigned | 读 2 字节并零扩展到 32 位 | **必须 2B 对齐**，`imm ∈ [-2048, +2047]` |
+| `Lw` | `lw` | Load Word | 读 4 字节（Rx `I32`/`Ptr` 统一用此项） | **必须 4B 对齐**，`imm ∈ [-2048, +2047]` |
+
+### A.6 内存写入 Store 与帧写入
+
+- **角色信息**：`def = nullopt`；普通 Store `uses = {0, 1}`、`StoreFrame` `uses = {0}`
+
+| `MOpcode` | 汇编 / 展开 | 英文全称 | MIR `operands` | 语义说明与限制 |
+| --- | --- | --- | --- | --- |
+| `Sb` | `sb val, imm(base)` | Store Byte | `[val, base, imm]` | 写 `val` 低 8 位（Rx `I1`/`I8` 统一用此项），1B 对齐，`imm ∈ [-2048, +2047]` |
+| `Sh` | `sh val, imm(base)` | Store Halfword | `[val, base, imm]` | 写 `val` 低 16 位，**必须 2B 对齐**，`imm ∈ [-2048, +2047]` |
+| `Sw` | `sw val, imm(base)` | Store Word | `[val, base, imm]` | 写 32 位字（Rx `I32`/`Ptr` 统一用此项），**必须 4B 对齐**，`imm ∈ [-2048, +2047]` |
+| `StoreFrame` | 由 `frame.cpp` 消解 | Store to Frame slot | `[val, FrameIndex(fi, extra_off)]` + `mem_bytes` | 写入栈对象/溢出槽：`mem_bytes = 1` 展开为 `sb`，`4` 展开为 `sw`；若 `off > 2047` 借 `t2` 算址 |
+
+### A.7 条件分支 B-type
+
+- **角色信息**：`def = nullopt`，`uses = {0, 1}`
+- **MIR `operands`**：`[rs1, rs2, BlockLabel]`；**汇编格式**：`<op> rs1, rs2, label`
+- **硬限制**：目标偏移必须在 `[-4096, +4094]` 字节内（超长由 `emit.cpp` 松弛为反向短分支 + `j` 跳板）。
+
+| `MOpcode` | 汇编 | 英文全称 | 跳转条件 |
+| --- | --- | --- | --- |
+| `Beq` | `beq` | Branch if Equal | `rs1 == rs2` |
+| `Bne` | `bne` | Branch if Not Equal | `rs1 != rs2` |
+| `Blt` | `blt` | Branch if Less Than | `(int32)rs1 < (int32)rs2`（有符号） |
+| `Bge` | `bge` | Branch if Greater than or Equal | `(int32)rs1 >= (int32)rs2`（有符号） |
+| `Bltu` | `bltu` | Branch if Less Than Unsigned | `(uint32)rs1 < (uint32)rs2`（无符号） |
+| `Bgeu` | `bgeu` | Branch if Greater than or Equal Unsigned | `(uint32)rs1 >= (uint32)rs2`（无符号） |
+
+### A.8 调用 / 跳转 / 返回 / 空指令
+
+- **角色信息**：`def = nullopt`，`uses = {}`
+
+| `MOpcode` | 汇编 / 展开 | 英文全称 | MIR `operands` | 语义与隐式寄存器约束 |
+| --- | --- | --- | --- | --- |
+| `Call` | `call sym` | Call subroutine | `[Symbol]`（配合 `call_arg_regs`） | 调用函数（REIMU 自动松弛为 `jal` 或 `auipc + jalr`）；隐式读 `a0..a{k-1}`，隐式破坏 `ra, t0..t6, a0..a7` |
+| `J` | `j label` | Jump | `[BlockLabel]` | 无条件跳转，底层等价伪指令 `jal zero, label`（范围 `[-1048576, +1048574]`；紧邻下一块时可在 `emit.cpp` 消除） |
+| `Ret` | 尾声 + `ret` | Return from subroutine | `[]` | 函数返回，由 `frame.cpp` 展开为尾声 + `ret`（底层等价伪指令 `jalr zero, 0(ra)`）；若 `has_return_value` 则隐式读 `a0` |
+| `Nop` | `nop` | No Operation | `[]` | 空操作，底层等价伪指令 `addi zero, zero, 0`（可用于 `Unreachable` 占位防悬空标签） |
+
