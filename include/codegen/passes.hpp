@@ -9,4 +9,7 @@ void runSpillAllRegAlloc(MFunction& fn);
 
 void finalizeFrames(MFunction& fn, const CodegenOptions& options);
 
+constexpr int64_t kMaxBranchDistance = 3800;
+void relaxBranches(MFunction& fn);
+
 }

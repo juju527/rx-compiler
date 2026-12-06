@@ -1,19 +1,26 @@
+#include "ir.hpp"
 #include "mir.hpp"
 #include "passes.hpp"
+#include <cstdint>
 #include <map>
 #include <stdexcept>
+#include <algorithm>
 
 using std::map;
 using std::to_string;
 using std::logic_error;
+using std::max;
+using std::min;
 
 namespace rx::Codegen {
 
 namespace {
+
 PhysReg argReg(size_t index){
     if (index >= 8) throw logic_error("too many parameters");
     return static_cast<PhysReg>(static_cast<uint8_t>(PhysReg::a0) + index);
 }
+
 uint8_t memBytes(IR::TypeId type){
     switch(type){
         case IR::I1: case IR::I8: return 1;
@@ -21,6 +28,8 @@ uint8_t memBytes(IR::TypeId type){
         default: throw logic_error("unsupported type for memory access");
     }
 }
+
+bool fitsImm12(int64_t val) { return val >= -2048 && val < 2048;}
 
 struct FunctionSelector{
     const IR::Module& module;
@@ -30,6 +39,7 @@ struct FunctionSelector{
     optional<size_t> current_block = nullopt;
     map<uint32_t, uint32_t> alloca_frame = {}, vreg_map = {};
     vector<uint32_t> param_vregs = {};
+    optional<uint32_t> outgoing_frame = nullopt;
 
     void emit(MInstruction inst) {
         if(current_block == nullopt) throw logic_error("no current block");
@@ -79,8 +89,251 @@ struct FunctionSelector{
         }
     }
 
+    void lowerBinary(const IR::Instruction& inst) {
+        if(!inst.result) throw logic_error("binary instruction has no result");
+        auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
+        const auto& lhs_op = inst.operands.at(0);
+        const auto& rhs_op = inst.operands.at(1);
+        auto lhs = materializeOperand(lhs_op);
+
+        switch(inst.opcode) {
+            case IR::Opcode::Add: case IR::Opcode::And: case IR::Opcode::Or: case IR::Opcode::Xor:{
+                bool tag = rhs_op.kind == IR::OperandKind::Constant && fitsImm12(int32_t(rhs_op.number));
+                MOpcode opcode;
+                switch(inst.opcode){
+                    case IR::Opcode::Add: opcode = tag ? MOpcode::Addi : MOpcode::Add; break;
+                    case IR::Opcode::And: opcode = tag ? MOpcode::Andi : MOpcode::And; break;
+                    case IR::Opcode::Or: opcode = tag ? MOpcode::Ori : MOpcode::Or; break;
+                    case IR::Opcode::Xor: opcode = tag ? MOpcode::Xori : MOpcode::Xor; break;
+                    default: throw logic_error("unreachable");
+                }
+                if(tag) emit({.opcode = opcode, .operands = {dst, lhs, MOperand::makeImm(rhs_op.number)}});
+                else {
+                    auto rhs = materializeOperand(rhs_op);
+                    emit({.opcode = opcode, .operands = {dst, lhs, rhs}});
+                }
+                break;
+            }
+            case IR::Opcode::Sub:{
+                if(rhs_op.kind == IR::OperandKind::Constant && fitsImm12(-int64_t(int32_t(rhs_op.number)))){
+                    emit({.opcode = MOpcode::Addi, .operands = {dst, lhs, MOperand::makeImm(-int32_t(rhs_op.number))}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
+                emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, rhs}});
+                break;
+            }
+            case IR::Opcode::Mul: case IR::Opcode::SDiv: case IR::Opcode::UDiv: case IR::Opcode::SRem: case IR::Opcode::URem:{
+                auto rhs = materializeOperand(rhs_op);
+                MOpcode opcode;
+                switch(inst.opcode){
+                    case IR::Opcode::Mul: opcode = MOpcode::Mul; break;
+                    case IR::Opcode::SDiv: opcode = MOpcode::Div; break;
+                    case IR::Opcode::UDiv: opcode = MOpcode::Divu; break;
+                    case IR::Opcode::SRem: opcode = MOpcode::Rem; break;
+                    case IR::Opcode::URem: opcode = MOpcode::Remu; break;
+                    default: throw logic_error("unreachable");
+                }
+                emit({.opcode = opcode, .operands = {dst, lhs, rhs}});
+                break;
+            }
+            case IR::Opcode::Shl: case IR::Opcode::AShr: case IR::Opcode::LShr:{
+                bool tag = rhs_op.kind == IR::OperandKind::Constant;
+                MOpcode opcode;
+                switch(inst.opcode){
+                    case IR::Opcode::Shl: opcode = tag ? MOpcode::Slli : MOpcode::Sll; break;
+                    case IR::Opcode::AShr: opcode = tag ? MOpcode::Srai : MOpcode::Sra; break;
+                    case IR::Opcode::LShr: opcode = tag ? MOpcode::Srli : MOpcode::Srl; break;
+                    default: throw logic_error("unreachable");
+                }
+                if(tag) emit({.opcode = opcode, .operands = {dst, lhs, MOperand::makeImm(rhs_op.number&31u)}});
+                else {
+                    auto rhs = materializeOperand(rhs_op);
+                    emit({.opcode = opcode, .operands = {dst, lhs, rhs}});
+                }
+                break;
+            }
+            default: throw logic_error("unsupported binary opcode");
+        }
+        return ;
+    }
+
+    void lowerIcmp(const IR::Instruction& inst) {
+        if(!inst.result) throw logic_error("icmp instruction has no result");
+        auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
+        auto lhs = materializeOperand(inst.operands.at(0));
+        auto rhs = materializeOperand(inst.operands.at(1));
+        switch(inst.predicate){
+            case IR::Predicate::EQ:{
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Xor, .operands = {tmp, lhs, rhs}});
+                emit({.opcode = MOpcode::Seqz, .operands = {dst, tmp}});
+                break;
+            }
+            case IR::Predicate::NE: {
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Xor, .operands = {tmp, lhs, rhs}});
+                emit({.opcode = MOpcode::Snez, .operands = {dst, tmp}});
+                break;
+            }
+            case IR::Predicate::SLT: emit({.opcode = MOpcode::Slt, .operands = {dst, lhs, rhs}}); break;
+            case IR::Predicate::SGT: emit({.opcode = MOpcode::Slt, .operands = {dst, rhs, lhs}}); break;
+            case IR::Predicate::ULT: emit({.opcode = MOpcode::Sltu, .operands = {dst, lhs, rhs}}); break;
+            case IR::Predicate::UGT: emit({.opcode = MOpcode::Sltu, .operands = {dst, rhs, lhs}}); break;
+            case IR::Predicate::SLE:{
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Slt, .operands = {tmp, rhs, lhs}});
+                emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
+                break;
+            }
+            case IR::Predicate::SGE:{
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Slt, .operands = {tmp, lhs, rhs}});
+                emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
+                break;
+            }
+            case IR::Predicate::ULE:{
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Sltu, .operands = {tmp, rhs, lhs}});
+                emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
+                break;
+            }
+            case IR::Predicate::UGE:{
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Sltu, .operands = {tmp, lhs, rhs}});
+                emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
+                break;
+            }
+            default: throw logic_error("unsupported icmp predicate");
+        }
+        return ;
+    }
+    
+    void lowerConvert(const IR::Instruction& inst) {
+        if(!inst.result) throw logic_error("convert instruction has no result");
+        auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
+        auto src = materializeOperand(inst.operands.at(0));
+        switch(inst.opcode){
+            case IR::Opcode::ZExt: emit({.opcode = MOpcode::Mv, .operands = {dst, src}}); break;
+            case IR::Opcode::Trunc: emit({.opcode = MOpcode::Andi, .operands = {dst, src, MOperand::makeImm(1)}}); break;
+            default: throw logic_error("unsupported convert opcode");
+        }
+        return ;
+    }
+
+    void lowerGEP(const IR::Instruction& inst) {
+        if(!inst.result) throw logic_error("gep instruction has no result");
+        IR::TypeId cur_type_id = inst.memory_type;
+        int64_t const_offset = 0;
+        optional<MOperand> dyn_offset = nullopt;
+        auto addScaledIndex = [&](const IR::Operand& idx_op, uint32_t stride) {
+            if(stride == 0) return ;
+            if(idx_op.kind == IR::OperandKind::Constant){
+                const_offset += int64_t(idx_op.number) * int32_t(stride);
+                return ;
+            }
+            auto idx = materializeOperand(idx_op);
+            MOperand scaled;
+            if(stride == 1) scaled = idx;
+            else if(stride > 1 && (stride & (stride - 1)) == 0){
+                auto shift = 0;
+                while((stride >> shift) > 1) shift++;
+                scaled = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Slli, .operands = {scaled, idx, MOperand::makeImm(shift)}});
+            }
+            else {
+                scaled = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Li, .operands = {scaled, MOperand::makeImm(stride)}});
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Mul, .operands = {tmp, idx, scaled}});
+                scaled = tmp;
+            }
+            if(dyn_offset == nullopt) dyn_offset = scaled;
+            else {
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Add, .operands = {tmp, *dyn_offset, scaled}});
+                dyn_offset = tmp;
+            }
+        };
+
+        for(size_t i = 1; i < inst.operands.size(); i++){
+            if(i == 1) {
+                uint32_t stride = module.type(cur_type_id).size;
+                addScaledIndex(inst.operands.at(1), stride);
+                continue;
+            }
+            const auto& cur_type = module.type(cur_type_id);
+            const auto& idx_op = inst.operands.at(i);
+            if(cur_type.kind == IR::TypeKind::Struct){
+                if(idx_op.kind != IR::OperandKind::Constant) throw logic_error("struct index must be constant");
+                size_t idx = idx_op.number;
+                const_offset += int64_t(cur_type.field_offsets.at(idx));
+                cur_type_id = cur_type.fields.at(idx);
+            }
+            else if(cur_type.kind == IR::TypeKind::Array){
+                uint32_t elem_size = module.type(cur_type.element).size;
+                addScaledIndex(idx_op, elem_size);
+                cur_type_id = cur_type.element;
+            }
+            else throw logic_error("gep: unexpected type kind");
+        }
+
+        auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
+        int32_t final_off = static_cast<int32_t>(const_offset);
+        auto fi = lookupAlloca(inst.operands.at(0));
+        if(fi != nullopt){
+            if(dyn_offset == nullopt) emit({.opcode = MOpcode::AddrOfFrame, .operands = {dst, MOperand::makeFrameIndex(*fi, final_off)}});
+            else {
+                auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::AddrOfFrame, .operands = {tmp, MOperand::makeFrameIndex(*fi, final_off)}});
+                emit({.opcode = MOpcode::Add, .operands = {dst, tmp, *dyn_offset}});
+            }
+        }
+        else {
+            MOperand cur = materializeOperand(inst.operands.at(0));
+            if(dyn_offset == nullopt && final_off == 0) {emit({.opcode = MOpcode::Mv, .operands = {dst, cur}}); return ;}
+            if(dyn_offset) {
+                MOperand target;
+                if(final_off == 0) target = dst;
+                else target = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Add, .operands = {target, cur, *dyn_offset}});
+                cur = target;
+            }
+            if(final_off != 0) {
+                if(fitsImm12(final_off)) emit({.opcode = MOpcode::Addi, .operands = {dst, cur, MOperand::makeImm(final_off)}});
+                else {
+                    auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                    emit({.opcode = MOpcode::Li, .operands = {tmp, MOperand::makeImm(final_off)}});
+                    emit({.opcode = MOpcode::Add, .operands = {dst, cur, tmp}});
+                }
+            }
+        }
+
+        return ;
+    }
+
+    uint32_t getOutgoingFrame() {
+        if(outgoing_frame != nullopt) return *outgoing_frame;
+        auto fi = mfunction.addFrame({.kind = FrameObject::Kind::OutgoingArg, .size = 0, .alignment = 4});
+        outgoing_frame = fi;
+        return fi;
+    }
+
     void lowerInstruction(const IR::Instruction& inst){
         switch(inst.opcode){
+            case IR::Opcode::Add: case IR::Opcode::Sub: case IR::Opcode::Mul: case IR::Opcode::SDiv: case IR::Opcode::UDiv: case IR::Opcode::SRem: case IR::Opcode::URem: 
+            case IR::Opcode::And: case IR::Opcode::Or: case IR::Opcode::Xor: case IR::Opcode::Shl: case IR::Opcode::AShr: case IR::Opcode::LShr:
+                lowerBinary(inst);
+                break;
+            case IR::Opcode::ICmp:
+                lowerIcmp(inst);
+                break;
+            case IR::Opcode::ZExt: case IR::Opcode::Trunc:
+                lowerConvert(inst);
+                break;
+            case IR::Opcode::GEP:
+                lowerGEP(inst);
+                break;
             case IR::Opcode::Load:{
                 auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
                 auto bytes = memBytes(inst.memory_type);
@@ -108,16 +361,25 @@ struct FunctionSelector{
                 break;
             }
             case IR::Opcode::Call:{
-                if(inst.operands.size() > 8) throw logic_error("too many parameters");
                 vector<MOperand> arg_regs;
                 arg_regs.reserve(inst.operands.size());
                 for(size_t i = 0; i < inst.operands.size(); i++){
                     auto arg = materializeOperand(inst.operands.at(i));
                     arg_regs.push_back(arg);
                 }
-                for(size_t i = 0; i < arg_regs.size(); i++)
+                if(arg_regs.size() > 8){
+                    auto stack_bytes = uint32_t((arg_regs.size() - 8) * 4);
+                    mfunction.max_outgoing_stack_bytes = max(mfunction.max_outgoing_stack_bytes, stack_bytes);
+                    auto fi = getOutgoingFrame();
+                    for(size_t i = 8; i < arg_regs.size(); i++){
+                        auto slot_off = int32_t((i - 8) * 4);
+                        emit({.opcode = MOpcode::StoreFrame, .operands = {arg_regs.at(i), MOperand::makeFrameIndex(fi, slot_off)}, .mem_bytes = 4});
+                    }
+                }
+                uint32_t reg_args = static_cast<uint32_t>(min(arg_regs.size(), size_t(8)));
+                for(size_t i = 0; i < reg_args; i++)
                     emit({.opcode = MOpcode::Mv, .operands = {MOperand::makePhysReg(argReg(i)), arg_regs.at(i)}});
-                emit({.opcode = MOpcode::Call, .operands = {MOperand::makeSymbol(inst.callee)}, .call_arg_regs = static_cast<uint8_t>(arg_regs.size())});
+                emit({.opcode = MOpcode::Call, .operands = {MOperand::makeSymbol(inst.callee)}, .call_arg_regs = static_cast<uint8_t>(reg_args)});
                 mfunction.has_call = true;
                 if(inst.result != nullopt){
                     auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
@@ -136,6 +398,14 @@ struct FunctionSelector{
                 emit({.opcode = MOpcode::J, .operands = {MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label)}});
                 break;
             }
+            case IR::Opcode::CondBr:{
+                auto cond = materializeOperand(inst.operands.at(0));
+                auto yes_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label);
+                auto no_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(1)).label);
+                emit({.opcode = MOpcode::Bne, .operands = {cond, MOperand::makePhysReg(PhysReg::zero), yes_block}});
+                emit({.opcode = MOpcode::J, .operands = {no_block}});
+                break;
+            }
             case IR::Opcode::Ret:{
                 if(inst.operands.empty()) emit({.opcode = MOpcode::Ret, .operands = {}});
                 else{
@@ -143,6 +413,10 @@ struct FunctionSelector{
                     emit({.opcode = MOpcode::Mv, .operands = {MOperand::makePhysReg(PhysReg::a0), val}});
                     emit({.opcode = MOpcode::Ret, .operands = {}});
                 }
+                break;
+            }
+            case IR::Opcode::Unreachable:{
+                emit({.opcode = MOpcode::Nop});
                 break;
             }
             default: throw logic_error("unsupported terminator opcode");
@@ -160,13 +434,16 @@ struct FunctionSelector{
             alloca_frame[alloca.result -> number] = fi;
         }
         size_t param_cnt = function.signature.parameters.size();
-        if(param_cnt > 8) throw logic_error("too many parameters");
         current_block = 0;
         param_vregs.reserve(param_cnt);
         for(size_t i = 0; i < param_cnt; i++){
-            int vreg = mfunction.newVReg();
+            auto vreg = mfunction.newVReg();
             param_vregs.push_back(vreg);
-            mfunction.blocks[0].instructions.push_back({.opcode = MOpcode::Mv, .operands = {MOperand::makeVReg(vreg), MOperand::makePhysReg(argReg(i))}});
+            if(i < 8) mfunction.blocks[0].instructions.push_back({.opcode = MOpcode::Mv, .operands = {MOperand::makeVReg(vreg), MOperand::makePhysReg(argReg(i))}});
+            else {
+                FrameObject obj = {.kind = FrameObject::Kind::IncomingArg, .size = 4, .alignment = 4, .arg_index = uint32_t(i)};
+                emit({.opcode = MOpcode::LoadFrame, .operands = {MOperand::makeVReg(vreg), MOperand::makeFrameIndex(mfunction.addFrame(obj), 0)}, .mem_bytes = 4});
+            }
         }
 
         for(size_t i = 0; i < function.blocks.size(); i++){

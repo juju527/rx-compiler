@@ -75,3 +75,34 @@ jobs:
           make -f tests/custom/oj/Makefile test STAGE=ir FILTER=official:codegen \
             CXX=g++ \
             ANTLR=false
+
+  codegen:
+    name: Codegen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libfmt-dev python3
+
+      - name: Set up xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+
+      - name: Build REIMU
+        run: |
+          sh scripts/prepare_reimu.sh
+          xmake f -y -P vendor/REIMU -m release -o target/reimu
+          xmake -y -P vendor/REIMU
+
+      - name: Run Codegen tests from standalone judge config
+        run: |
+          make -f tests/custom/oj/Makefile test STAGE=codegen FILTER=official:codegen \
+            CXX=g++ \
+            ANTLR=false

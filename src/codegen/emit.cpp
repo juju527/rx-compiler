@@ -1,10 +1,14 @@
 #include "codegen.hpp"
+#include "passes.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
 #include <stdexcept>
+#include <map>
 
 using std::logic_error;
+using std::to_string;
+using std::map;
 
 namespace rx::Codegen {
 
@@ -190,6 +194,88 @@ void emitFunction(const MFunction& fn, std::ostream& out) {
 
 }
 
+namespace {
+
+bool isConditionalBranch(MOpcode op) { return op == MOpcode::Beq || op == MOpcode::Bne || op == MOpcode::Blt || op == MOpcode::Bge || op == MOpcode::Bltu || op == MOpcode::Bgeu;}
+
+MOpcode invertBranch(MOpcode op) {
+    switch (op) {
+        case MOpcode::Beq: return MOpcode::Bne;
+        case MOpcode::Bne: return MOpcode::Beq;
+        case MOpcode::Blt: return MOpcode::Bge;
+        case MOpcode::Bge: return MOpcode::Blt;
+        case MOpcode::Bltu: return MOpcode::Bgeu;
+        case MOpcode::Bgeu: return MOpcode::Bltu;
+        default: throw logic_error("invertBranch: not a conditional branch opcode");
+    }
+}
+
+int64_t estimateInstBytes(MOpcode op) {
+    switch (op) {
+        case MOpcode::Li: case MOpcode::La: case MOpcode::Call: 
+            return 8;
+        case MOpcode::Add: case MOpcode::Sub: case MOpcode::Sll: case MOpcode::Slt: case MOpcode::Sltu:
+        case MOpcode::Xor: case MOpcode::Srl: case MOpcode::Sra: case MOpcode::Or: case MOpcode::And:
+        case MOpcode::Mul: case MOpcode::Div: case MOpcode::Divu: case MOpcode::Rem: case MOpcode::Remu:
+        case MOpcode::Addi: case MOpcode::Slti: case MOpcode::Sltiu: case MOpcode::Xori: case MOpcode::Ori: case MOpcode::Andi:
+        case MOpcode::Slli: case MOpcode::Srli: case MOpcode::Srai:
+        case MOpcode::Mv: case MOpcode::Seqz: case MOpcode::Snez:
+        case MOpcode::Lui:
+        case MOpcode::Lb: case MOpcode::Lbu: case MOpcode::Lh: case MOpcode::Lhu: case MOpcode::Lw:
+        case MOpcode::Sb: case MOpcode::Sh: case MOpcode::Sw:
+        case MOpcode::Beq: case MOpcode::Bne: case MOpcode::Blt: case MOpcode::Bge: case MOpcode::Bltu: case MOpcode::Bgeu:
+        case MOpcode::J: case MOpcode::Ret: case MOpcode::Nop:
+            return 4;
+        default: throw logic_error("estimateInstBytes: unknown opcode");
+    }
+}
+
+
+}
+
+void relaxBranches(MFunction& fn) {
+    uint32_t tramp_id = 0;
+    while(true) {
+        map<string, int64_t> block_offsets = {};
+        int64_t pc = 0;
+        for(size_t i = 0; i < fn.blocks.size(); i++) {
+            block_offsets[fn.blocks[i].label] = pc;
+            for (const auto& inst : fn.blocks[i].instructions) pc += estimateInstBytes(inst.opcode);
+        }
+
+        bool changed = false;
+        pc = 0;
+        vector<MBlock> new_blocks;
+        for(size_t i = 0; i < fn.blocks.size(); i++) {
+            MBlock cur;
+            cur.label = fn.blocks[i].label;
+            for (const auto& inst : fn.blocks[i].instructions) {
+                auto inst_pc = pc;
+                pc += estimateInstBytes(inst.opcode);
+                if(isConditionalBranch(inst.opcode)) {
+                    auto target = symbolText(inst.operands.at(2), MOperand::Kind::BlockLabel);
+                    auto target_pc = block_offsets.at(target);
+                    int64_t offset = target_pc - inst_pc;
+                    if(offset < -kMaxBranchDistance || offset > kMaxBranchDistance){
+                        auto new_label = ".L." + fn.symbol + ".tramp." + to_string(tramp_id++);
+                        cur.instructions.push_back({.opcode = invertBranch(inst.opcode), .operands = {inst.operands.at(0), inst.operands.at(1), MOperand::makeBlockLabel(new_label)}});
+                        cur.instructions.push_back({.opcode = MOpcode::J, .operands = {MOperand::makeBlockLabel(target)}});
+                        new_blocks.push_back(std::move(cur));
+                        cur = MBlock{.label = new_label, .instructions = {}};
+                        changed = true;
+                        continue;
+                    }
+                }
+                cur.instructions.push_back(inst);
+            }
+            new_blocks.push_back(std::move(cur));
+        }
+        if (!changed) break;
+        fn.blocks = std::move(new_blocks);
+    }
+    return ;
+}
+
 void writeAsm(const MModule& module, std::ostream& out) {
     emitGlobals(module.globals, out);
     if (!module.functions.empty()) {
@@ -198,5 +284,6 @@ void writeAsm(const MModule& module, std::ostream& out) {
     }
     return ;
 }
+
 
 }

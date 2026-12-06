@@ -12,6 +12,7 @@ MModule compile(const IR::Module& module, const CodegenOptions& options){
         if(options.regalloc == RegAllocStrategy::SpillAll) runSpillAllRegAlloc(fn);
         else throw logic_error("compile: unsupported regalloc strategy");
         finalizeFrames(fn, options);
+        if(options.relax_branches) relaxBranches(fn);
     }
     return mmodule;
 }
