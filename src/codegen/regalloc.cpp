@@ -1,10 +1,26 @@
 #include "passes.hpp"
+#include <algorithm>
 #include <stdexcept>
+#include <functional>
+#include <optional>
+#include <vector>
+#include <string>
+#include <queue>
+#include <array>
+#include <bit>
+#include <map>
 
 using std::logic_error;
+using std::vector;
+using std::map;
+using std::string;
+using std::max;
+using std::min;
+using std::array;
+using std::optional;
+using std::pair;
 
 namespace rx::Codegen {
-
 namespace {
 
 struct VRegLocation {
@@ -19,6 +35,272 @@ struct VRegLocation {
 };
 
 using AllocationPlan = vector<VRegLocation>;
+
+AllocationPlan buildSpillAllPlan(MFunction& fn) {
+    AllocationPlan plan(fn.next_vreg);
+    for(const auto& block : fn.blocks) {
+        for(const auto& inst : block.instructions) {
+            const auto roles = operandRoles(inst.opcode);
+            for(size_t idx : roles.uses) {
+                const MOperand& op = inst.operands.at(idx);
+                if(op.kind != MOperand::Kind::VReg) continue;
+                if(plan[op.vreg].kind != VRegLocation::Kind::Unassigned) continue;
+                plan[op.vreg] = VRegLocation::makeSpill(fn.addFrame({.kind = FrameObject::Kind::SpillSlot, .size = 4, .alignment = 4}));
+            }
+            if(roles.def){
+                const MOperand& op = inst.operands.at(*roles.def);
+                if(op.kind != MOperand::Kind::VReg) continue;
+                if(plan[op.vreg].kind != VRegLocation::Kind::Unassigned) continue;
+                plan[op.vreg] = VRegLocation::makeSpill(fn.addFrame({.kind = FrameObject::Kind::SpillSlot, .size = 4, .alignment = 4}));
+            }
+        }
+    }
+    return plan;
+}
+
+struct CFGInfo {
+    vector<vector<size_t>> succs;
+    vector<size_t> order;
+};
+
+bool isConditionalBranch(MOpcode op) { return op == MOpcode::Beq || op == MOpcode::Bne || op == MOpcode::Blt || op == MOpcode::Bge || op == MOpcode::Bltu || op == MOpcode::Bgeu;}
+
+vector<vector<size_t>> buildSuccs(const MFunction& fn) {
+    map<string, size_t> label_to_idx = {};
+    for(size_t i = 0; i < fn.blocks.size(); i++) label_to_idx[fn.blocks[i].label] = i;
+    vector<vector<size_t>> succs(fn.blocks.size());
+    auto add_edge = [&](size_t from, const MOperand& target_op) {
+        if(target_op.kind != MOperand::Kind::BlockLabel) throw logic_error("buildSuccs: target operand is not a BlockLabel");
+        auto it = label_to_idx.find(target_op.symbol);
+        if(it == label_to_idx.end()) throw logic_error("buildSuccs: unknown label");
+        size_t to = it->second;
+        if(std::find(succs[from].begin(), succs[from].end(), to) != succs[from].end()) return ;
+        succs[from].push_back(to);
+    };
+    for(size_t i = 0; i < fn.blocks.size(); i++) {
+        const auto& block = fn.blocks[i];
+        for(const auto& inst : block.instructions) {
+            if(inst.opcode == MOpcode::J) add_edge(i, inst.operands[0]);
+            else if(isConditionalBranch(inst.opcode)) add_edge(i, inst.operands[2]);
+        }
+    }
+    return succs;
+}
+
+vector<size_t> computeBlockOrder(size_t num_blocks, const vector<vector<size_t>>& succs) {
+    if(num_blocks == 0) return {};
+    vector<uint8_t> visited(num_blocks, 0);
+    vector<size_t> order;order.reserve(num_blocks);
+    std::function<void(size_t)> dfs = [&](size_t idx) {
+        if(visited[idx]) return ;
+        visited[idx] = 1;
+        for(size_t s : succs[idx]) dfs(s);
+        order.push_back(idx);
+    };
+    dfs(0);
+    std::reverse(order.begin(), order.end());
+    for(size_t i = 0; i < num_blocks; i++) if(!visited[i]) order.push_back(i);
+    return order;
+}
+
+struct BitSet {
+    vector<uint64_t> bits;
+    explicit BitSet(size_t size) : bits((size + 63) / 64, 0) {}
+    void set(size_t idx) {bits[idx >> 6] |= (1ull << (idx & 63));}
+    bool get(size_t idx) const {return (bits[idx >> 6] & (1ull << (idx & 63))) != 0;}
+    void clear() {std::fill(bits.begin(), bits.end(), 0);}
+    void Union(const BitSet& other) {
+        for(size_t i = 0; i < bits.size(); i++) bits[i] |= other.bits[i];
+        return ;
+    }
+    bool updateLiveIn(const BitSet& ue_var, const BitSet& live_out, const BitSet& var_kill) {
+        bool changed = false;
+        for(size_t i = 0; i < bits.size(); i++) {
+            auto new_in = ue_var.bits[i] | (live_out.bits[i] & ~var_kill.bits[i]);
+            if(new_in != bits[i]) bits[i] = new_in, changed = true;
+        }
+        return changed;
+    }
+    template <class Fn>
+    void forEach(Fn&& fn) const {
+        for(size_t i = 0; i < bits.size(); i++) {
+            uint64_t b = bits[i];
+            while(b) {
+                auto tz = std::countr_zero(b);
+                fn((uint32_t)(i * 64 + tz));
+                b &= (b-1);
+            }
+        }
+    }
+};
+
+struct LivenessInfo {
+    vector<BitSet> live_in;
+    vector<BitSet> live_out;
+};
+
+LivenessInfo computeLiveness(const MFunction& fn, const CFGInfo& cfg) {
+    auto block_size = fn.blocks.size();
+    vector<BitSet> ue_var(block_size, BitSet(fn.next_vreg));
+    vector<BitSet> var_kill(block_size, BitSet(fn.next_vreg));
+    vector<BitSet> live_in(block_size, BitSet(fn.next_vreg));
+    vector<BitSet> live_out(block_size, BitSet(fn.next_vreg));
+    for(size_t i = 0; i < block_size; i++) {
+        const auto& block = fn.blocks[i];
+        for(const auto& inst : block.instructions) {
+            const auto roles = operandRoles(inst.opcode);
+            for(size_t idx : roles.uses) {
+                const MOperand& op = inst.operands[idx];
+                if(op.kind == MOperand::Kind::VReg && !var_kill[i].get(op.vreg)) ue_var[i].set(op.vreg);
+            }
+            if(roles.def) {
+                const MOperand& op = inst.operands[*roles.def];
+                if(op.kind == MOperand::Kind::VReg) var_kill[i].set(op.vreg);
+            }
+        }
+    }
+    bool changed = true;
+    while(changed) {
+        changed = false;
+        for(size_t i = cfg.order.size(); i-- > 0; ) {
+            size_t idx = cfg.order[i];
+            live_out[idx].clear();
+            for(size_t s : cfg.succs[idx]) live_out[idx].Union(live_in[s]);
+            changed |= live_in[idx].updateLiveIn(ue_var[idx], live_out[idx], var_kill[idx]);
+        }
+    }
+    return {std::move(live_in), std::move(live_out)};
+}
+
+struct LiveInterval {
+    uint32_t vreg = 0, start = 0, end = 0;
+    bool cross_call = false;
+    bool operator<(const LiveInterval& other) const {return start == other.start ? end == other.end ? vreg < other.vreg : end < other.end : start < other.start;}
+};
+
+vector<LiveInterval> buildIntervals(const MFunction& fn, const CFGInfo& cfg, const LivenessInfo& liveness) {
+    vector<LiveInterval> range(fn.next_vreg);
+    vector<uint8_t> valid(fn.next_vreg, 0);
+    
+    auto extend = [&](uint32_t vreg, uint32_t pos) {
+        if(!valid[vreg]) valid[vreg] = 1, range[vreg] = {vreg, pos, pos, false};
+        else range[vreg].start = min(range[vreg].start, pos), range[vreg].end = max(range[vreg].end, pos);
+    };
+
+    uint32_t pos = 0;
+    vector<uint32_t> call_positions;
+    for(auto b: cfg.order) {
+        const auto& block = fn.blocks[b];
+        uint32_t block_start = pos;
+        liveness.live_in[b].forEach([&](uint32_t vreg){extend(vreg, block_start);});
+        for(const auto& inst : block.instructions) {
+            uint32_t inst_pos = pos; pos+=2;
+            if(inst.opcode == MOpcode::Call) call_positions.push_back(inst_pos);
+            const auto roles = operandRoles(inst.opcode);
+            for(size_t idx : roles.uses) {
+                const MOperand& op = inst.operands[idx];
+                if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos);
+            }
+            if(roles.def) {
+                const MOperand& op = inst.operands[*roles.def];
+                if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos);
+            }
+        }
+        if(block.instructions.empty()) pos+=2;
+        uint32_t block_end = pos - 1;
+        liveness.live_out[b].forEach([&](uint32_t vreg){extend(vreg, block_end);});
+    }
+    vector<LiveInterval> intervals;
+    intervals.reserve(fn.next_vreg);
+    for(size_t i = 0; i < range.size(); i++) {
+        if(!valid[i]) continue;
+        auto it = std::lower_bound(call_positions.begin(), call_positions.end(), range[i].start);
+        bool cross = false;
+        if(it != call_positions.end() && *it <= range[i].end) cross = true;
+        intervals.push_back({range[i].vreg, range[i].start, range[i].end, cross});
+    }
+    std::sort(intervals.begin(), intervals.end());
+    return intervals;
+}
+
+vector<size_t> linearScanRegisters(const vector<LiveInterval>& intervals, AllocationPlan& plan) {
+    array<PhysReg,4> kCallerRegs = {PhysReg::t3, PhysReg::t4, PhysReg::t5, PhysReg::t6};
+    array<PhysReg,12> kCalleeRegs = {PhysReg::s0, PhysReg::s1, PhysReg::s2, PhysReg::s3, PhysReg::s4, PhysReg::s5, PhysReg::s6, PhysReg::s7, PhysReg::s8, PhysReg::s9, PhysReg::s10, PhysReg::s11};
+    uint32_t free_mask = 0;
+    vector<size_t> active, spill;
+    auto take_reg = [&](const auto& pool) -> optional<PhysReg> {
+        for(PhysReg reg : pool) {
+            if(free_mask & regBit(reg)) {
+                free_mask ^= regBit(reg);
+                return reg;
+            }
+        }
+        return nullopt;
+    };
+    for(size_t i = 0; i < kCallerRegs.size(); i++) free_mask |= regBit(kCallerRegs[i]);
+    for(size_t i = 0; i < kCalleeRegs.size(); i++) free_mask |= regBit(kCalleeRegs[i]);
+
+    for(size_t i = 0; i < intervals.size(); i++) {
+        const auto& cur = intervals[i];
+        for(size_t j = 0; j < active.size(); ) {
+            const auto& active_interval = intervals[active[j]];
+            if(active_interval.end > cur.start) {j++; continue;}
+            PhysReg preg = plan[active_interval.vreg].preg;
+            free_mask |= regBit(preg);
+            active.erase(active.begin() + j);
+        }
+        
+        optional<PhysReg> preg;
+        if(cur.cross_call) preg = take_reg(kCalleeRegs);
+        else {
+            preg = take_reg(kCallerRegs);
+            if(preg == nullopt) preg = take_reg(kCalleeRegs);
+        }
+        if(preg != nullopt) {
+            plan[cur.vreg] = VRegLocation::makeReg(*preg);
+            active.push_back(i);
+            continue;
+        }
+        
+        optional<size_t> victim_pos = nullopt;
+        for(size_t j = 0; j < active.size(); j++) {
+            const auto& cand = intervals[active[j]];
+            PhysReg preg = plan[cand.vreg].preg;
+            if(cur.cross_call && !isCalleeSaved(preg)) continue;
+            if(!victim_pos || cand.end > intervals[active[*victim_pos]].end) victim_pos = j;
+        }
+        if(victim_pos != nullopt && intervals[active[*victim_pos]].end > cur.end) {
+            size_t victim_idx = active[*victim_pos];
+            PhysReg preg = plan[intervals[victim_idx].vreg].preg;
+            plan[intervals[victim_idx].vreg] = {};
+            plan[cur.vreg] = VRegLocation::makeReg(preg);
+            active[*victim_pos] = i;
+            spill.push_back(victim_idx);
+        }
+        else spill.push_back(i);
+    }
+
+    return spill;
+}
+
+void assignSpillSlots(MFunction& fn, const vector<LiveInterval>& intervals, vector<size_t>& spilled, AllocationPlan& plan) {
+    std::sort(spilled.begin(), spilled.end());
+    vector<uint32_t> free_slots;
+    std::priority_queue<pair<uint32_t, uint32_t>, vector<pair<uint32_t, uint32_t>>, std::greater<>> active_spills;
+    for(auto idx : spilled) {
+        const auto& cur = intervals[idx];
+        while(!active_spills.empty() && active_spills.top().first <= cur.start) {
+            free_slots.push_back(active_spills.top().second);
+            active_spills.pop();
+        }
+        uint32_t fi;
+        if(!free_slots.empty()) fi = free_slots.back(), free_slots.pop_back();
+        else fi = fn.addFrame({.kind = FrameObject::Kind::SpillSlot, .size = 4, .alignment = 4});
+        plan[cur.vreg] = VRegLocation::makeSpill(fi);
+        active_spills.push({cur.end, fi});
+    }
+    return ;
+}
 
 void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
     uint32_t callee_mask = 0;
@@ -87,32 +369,22 @@ void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
     return ;
 }
 
-AllocationPlan buildSpillAllPlan(MFunction& fn) {
-    AllocationPlan plan(fn.next_vreg);
-    for(const auto& block : fn.blocks) {
-        for(const auto& inst : block.instructions) {
-            const auto roles = operandRoles(inst.opcode);
-            for(size_t idx : roles.uses) {
-                const MOperand& op = inst.operands.at(idx);
-                if(op.kind != MOperand::Kind::VReg) continue;
-                if(plan[op.vreg].kind != VRegLocation::Kind::Unassigned) continue;
-                plan[op.vreg] = VRegLocation::makeSpill(fn.addFrame({.kind = FrameObject::Kind::SpillSlot, .size = 4, .alignment = 4}));
-            }
-            if(roles.def){
-                const MOperand& op = inst.operands.at(*roles.def);
-                if(op.kind != MOperand::Kind::VReg) continue;
-                if(plan[op.vreg].kind != VRegLocation::Kind::Unassigned) continue;
-                plan[op.vreg] = VRegLocation::makeSpill(fn.addFrame({.kind = FrameObject::Kind::SpillSlot, .size = 4, .alignment = 4}));
-            }
-        }
-    }
-    return plan;
-}
-
 }
 
 void runSpillAllRegAlloc(MFunction& fn) {
     rewriteFunction(fn, buildSpillAllPlan(fn));
+    return ;
+}
+
+void runLinearScanRegAlloc(MFunction& fn) {
+    auto succs = buildSuccs(fn);
+    auto cfg = CFGInfo{succs, computeBlockOrder(fn.blocks.size(), succs)};
+    auto liveness = computeLiveness(fn, cfg);
+    auto intervals = buildIntervals(fn, cfg, liveness);
+    AllocationPlan plan(fn.next_vreg);
+    auto spilled = linearScanRegisters(intervals, plan);
+    assignSpillSlots(fn, intervals, spilled, plan);
+    rewriteFunction(fn, plan);
     return ;
 }
 

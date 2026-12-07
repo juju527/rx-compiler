@@ -8,7 +8,7 @@ namespace rx::Codegen {
 enum class RegAllocStrategy {SpillAll, LinearScan,};
 
 struct CodegenOptions {
-    RegAllocStrategy regalloc = RegAllocStrategy::SpillAll;
+    RegAllocStrategy regalloc = RegAllocStrategy::LinearScan;
     bool fuse_icmp_branch = true;
     bool omit_leaf_ra = true;
     bool relax_branches = true;

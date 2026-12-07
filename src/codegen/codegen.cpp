@@ -9,8 +9,11 @@ namespace rx::Codegen {
 MModule compile(const IR::Module& module, const CodegenOptions& options){
     auto mmodule = selectInstructions(module, options);
     for(auto& fn : mmodule.functions) {
-        if(options.regalloc == RegAllocStrategy::SpillAll) runSpillAllRegAlloc(fn);
-        else throw logic_error("compile: unsupported regalloc strategy");
+        switch(options.regalloc) {
+            case RegAllocStrategy::SpillAll: runSpillAllRegAlloc(fn); break;
+            case RegAllocStrategy::LinearScan: runLinearScanRegAlloc(fn); break;
+            default: throw logic_error("compile: unknown regalloc strategy");
+        }
         finalizeFrames(fn, options);
         if(options.relax_branches) relaxBranches(fn);
     }
