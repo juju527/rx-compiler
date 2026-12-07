@@ -175,10 +175,18 @@ LivenessInfo computeLiveness(const MFunction& fn, const CFGInfo& cfg) {
 struct LiveInterval {
     uint32_t vreg = 0, start = 0, end = 0;
     bool cross_call = false;
+    optional<PhysReg> hint = nullopt;
     bool operator<(const LiveInterval& other) const {return start == other.start ? end == other.end ? vreg < other.vreg : end < other.end : start < other.start;}
 };
 
-vector<LiveInterval> buildIntervals(const MFunction& fn, const CFGInfo& cfg, const LivenessInfo& liveness) {
+using FixedRanges = array<vector<pair<uint32_t, uint32_t>>, 8>;
+
+struct IntervalInfo { vector<LiveInterval> intervals; FixedRanges fixed; };
+
+bool isArgReg(PhysReg reg) {return reg >= PhysReg::a0 && reg <= PhysReg::a7;}
+uint8_t argRegIndex(PhysReg reg) {return static_cast<uint8_t>(reg) - static_cast<uint8_t>(PhysReg::a0);}
+
+IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const LivenessInfo& liveness) {
     vector<LiveInterval> range(fn.next_vreg);
     vector<uint8_t> valid(fn.next_vreg, 0);
     
@@ -187,23 +195,55 @@ vector<LiveInterval> buildIntervals(const MFunction& fn, const CFGInfo& cfg, con
         else range[vreg].start = min(range[vreg].start, pos), range[vreg].end = max(range[vreg].end, pos);
     };
 
-    uint32_t pos = 0;
+    uint32_t pos = 2;
     vector<uint32_t> call_positions;
+    FixedRanges fixed;
+    vector<optional<PhysReg>> hints(fn.next_vreg, nullopt);
     for(auto b: cfg.order) {
         const auto& block = fn.blocks[b];
         uint32_t block_start = pos;
+        array<optional<uint32_t>, 8> open_start;
         liveness.live_in[b].forEach([&](uint32_t vreg){extend(vreg, block_start);});
-        for(const auto& inst : block.instructions) {
+        for(size_t i = 0; i < block.instructions.size(); i++) {
+            const auto& inst = block.instructions[i];
             uint32_t inst_pos = pos; pos+=2;
             if(inst.opcode == MOpcode::Call) call_positions.push_back(inst_pos);
             const auto roles = operandRoles(inst.opcode);
             for(size_t idx : roles.uses) {
                 const MOperand& op = inst.operands[idx];
                 if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos);
+                else if(op.kind == MOperand::Kind::PhysReg && isArgReg(op.preg)) {
+                    uint8_t arg_idx = argRegIndex(op.preg);
+                    if(open_start[arg_idx]) {
+                        fixed[arg_idx].push_back({*open_start[arg_idx], inst_pos});
+                        open_start[arg_idx] = nullopt;
+                    }
+                    else if(b == 0) fixed[arg_idx].push_back({0, inst_pos});
+                }
             }
             if(roles.def) {
                 const MOperand& op = inst.operands[*roles.def];
                 if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos);
+                else if(op.kind == MOperand::Kind::PhysReg && isArgReg(op.preg)) open_start[argRegIndex(op.preg)] = inst_pos;
+            }
+
+            if(inst.opcode == MOpcode::Call) {
+                for(size_t a = 0; a < inst.call_arg_regs; a++)
+                    if(open_start[a])
+                        fixed[a].push_back({*open_start[a], inst_pos});
+                open_start.fill(nullopt);
+                if(i + 1 < block.instructions.size() && block.instructions[i+1].opcode == MOpcode::Mv && block.instructions[i+1].operands[1].kind == MOperand::Kind::PhysReg && block.instructions[i+1].operands[1].preg == PhysReg::a0) open_start[0] = inst_pos;
+            }
+            else if(inst.opcode == MOpcode::Ret) {
+                if(fn.has_return_value && open_start[0]) fixed[0].push_back({*open_start[0], inst_pos}), open_start[0] = nullopt;
+            }
+            else if(inst.opcode == MOpcode::Mv) {
+                if(inst.operands[0].kind == MOperand::Kind::VReg && inst.operands[1].kind == MOperand::Kind::PhysReg && isArgReg(inst.operands[1].preg)){
+                    if(!hints[inst.operands[0].vreg]) hints[inst.operands[0].vreg] = inst.operands[1].preg;
+                }
+                else if(inst.operands[0].kind == MOperand::Kind::PhysReg && isArgReg(inst.operands[0].preg) && inst.operands[1].kind == MOperand::Kind::VReg) {
+                    if(!hints[inst.operands[1].vreg]) hints[inst.operands[1].vreg] = inst.operands[0].preg;
+                }
             }
         }
         if(block.instructions.empty()) pos+=2;
@@ -217,20 +257,29 @@ vector<LiveInterval> buildIntervals(const MFunction& fn, const CFGInfo& cfg, con
         auto it = std::lower_bound(call_positions.begin(), call_positions.end(), range[i].start);
         bool cross = false;
         if(it != call_positions.end() && *it <= range[i].end) cross = true;
-        intervals.push_back({range[i].vreg, range[i].start, range[i].end, cross});
+        intervals.push_back({range[i].vreg, range[i].start, range[i].end, cross, hints[i]});
     }
     std::sort(intervals.begin(), intervals.end());
-    return intervals;
+    return {std::move(intervals), std::move(fixed)};
 }
 
-vector<size_t> linearScanRegisters(const vector<LiveInterval>& intervals, AllocationPlan& plan) {
-    array<PhysReg,4> kCallerRegs = {PhysReg::t3, PhysReg::t4, PhysReg::t5, PhysReg::t6};
+bool conflictsFixed(const LiveInterval& iv, PhysReg reg, const FixedRanges& fixed) {
+    if(!isArgReg(reg)) return false;
+    const auto& ranges = fixed[argRegIndex(reg)];
+    auto it = std::lower_bound(ranges.begin(), ranges.end(), iv.start, [](const auto& a, uint32_t b) { return a.second <= b; });
+    return it != ranges.end() && it->first < iv.end;
+}
+
+vector<size_t> linearScanRegisters(const IntervalInfo& info, AllocationPlan& plan) {
+    const auto& intervals = info.intervals;
+    const auto& fixed = info.fixed;
+    array<PhysReg,12> kCallerRegs = {PhysReg::t3, PhysReg::t4, PhysReg::t5, PhysReg::t6, PhysReg::a7, PhysReg::a6, PhysReg::a5, PhysReg::a4, PhysReg::a3, PhysReg::a2, PhysReg::a1, PhysReg::a0};
     array<PhysReg,12> kCalleeRegs = {PhysReg::s0, PhysReg::s1, PhysReg::s2, PhysReg::s3, PhysReg::s4, PhysReg::s5, PhysReg::s6, PhysReg::s7, PhysReg::s8, PhysReg::s9, PhysReg::s10, PhysReg::s11};
     uint32_t free_mask = 0;
     vector<size_t> active, spill;
-    auto take_reg = [&](const auto& pool) -> optional<PhysReg> {
+    auto take_reg = [&](const LiveInterval& cur, const auto& pool) -> optional<PhysReg> {
         for(PhysReg reg : pool) {
-            if(free_mask & regBit(reg)) {
+            if(free_mask & regBit(reg) && !conflictsFixed(cur, reg, fixed)) {
                 free_mask ^= regBit(reg);
                 return reg;
             }
@@ -251,10 +300,13 @@ vector<size_t> linearScanRegisters(const vector<LiveInterval>& intervals, Alloca
         }
         
         optional<PhysReg> preg;
-        if(cur.cross_call) preg = take_reg(kCalleeRegs);
+        if(cur.cross_call) preg = take_reg(cur, kCalleeRegs);
         else {
-            preg = take_reg(kCallerRegs);
-            if(preg == nullopt) preg = take_reg(kCalleeRegs);
+            if(cur.hint && (free_mask & regBit(*cur.hint)) && !conflictsFixed(cur, *cur.hint, fixed)) preg = *cur.hint, free_mask ^= regBit(*cur.hint);
+            else {
+                preg = take_reg(cur, kCallerRegs);
+                if(preg == nullopt) preg = take_reg(cur, kCalleeRegs);
+            }
         }
         if(preg != nullopt) {
             plan[cur.vreg] = VRegLocation::makeReg(*preg);
@@ -267,6 +319,7 @@ vector<size_t> linearScanRegisters(const vector<LiveInterval>& intervals, Alloca
             const auto& cand = intervals[active[j]];
             PhysReg preg = plan[cand.vreg].preg;
             if(cur.cross_call && !isCalleeSaved(preg)) continue;
+            if(conflictsFixed(cur, preg, fixed)) continue;
             if(!victim_pos || cand.end > intervals[active[*victim_pos]].end) victim_pos = j;
         }
         if(victim_pos != nullopt && intervals[active[*victim_pos]].end > cur.end) {
@@ -380,10 +433,10 @@ void runLinearScanRegAlloc(MFunction& fn) {
     auto succs = buildSuccs(fn);
     auto cfg = CFGInfo{succs, computeBlockOrder(fn.blocks.size(), succs)};
     auto liveness = computeLiveness(fn, cfg);
-    auto intervals = buildIntervals(fn, cfg, liveness);
+    auto info = buildIntervals(fn, cfg, liveness);
     AllocationPlan plan(fn.next_vreg);
-    auto spilled = linearScanRegisters(intervals, plan);
-    assignSpillSlots(fn, intervals, spilled, plan);
+    auto spilled = linearScanRegisters(info, plan);
+    assignSpillSlots(fn, info.intervals, spilled, plan);
     rewriteFunction(fn, plan);
     return ;
 }
