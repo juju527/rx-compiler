@@ -392,13 +392,34 @@ struct FunctionSelector{
         }
     }
 
-    void lowerTerminator(const IR::Instruction& inst){
+    void lowerTerminator(const IR::Instruction& inst, const IR::Instruction* fused_icmp = nullptr){
         switch(inst.opcode){
             case IR::Opcode::Br:{
                 emit({.opcode = MOpcode::J, .operands = {MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label)}});
                 break;
             }
             case IR::Opcode::CondBr:{
+                if(fused_icmp != nullptr) {
+                    auto lhs = materializeOperand(fused_icmp -> operands.at(0));
+                    auto rhs = materializeOperand(fused_icmp -> operands.at(1));
+                    auto yes_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label);
+                    auto no_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(1)).label);
+                    switch(fused_icmp -> predicate){
+                        case IR::Predicate::EQ: emit({.opcode = MOpcode::Beq, .operands = {lhs, rhs, yes_block}}); break;
+                        case IR::Predicate::NE: emit({.opcode = MOpcode::Bne, .operands = {lhs, rhs, yes_block}}); break;
+                        case IR::Predicate::SLT: emit({.opcode = MOpcode::Blt, .operands = {lhs, rhs, yes_block}}); break;
+                        case IR::Predicate::SGT: emit({.opcode = MOpcode::Blt, .operands = {rhs, lhs, yes_block}}); break;
+                        case IR::Predicate::ULT: emit({.opcode = MOpcode::Bltu, .operands = {lhs, rhs, yes_block}}); break;
+                        case IR::Predicate::UGT: emit({.opcode = MOpcode::Bltu, .operands = {rhs, lhs, yes_block}}); break;
+                        case IR::Predicate::SLE: emit({.opcode = MOpcode::Bge, .operands = {rhs, lhs, yes_block}}); break;
+                        case IR::Predicate::SGE: emit({.opcode = MOpcode::Bge, .operands = {lhs, rhs, yes_block}}); break;
+                        case IR::Predicate::ULE: emit({.opcode = MOpcode::Bgeu, .operands = {rhs, lhs, yes_block}}); break;
+                        case IR::Predicate::UGE: emit({.opcode = MOpcode::Bgeu, .operands = {lhs, rhs, yes_block}}); break;
+                        default: throw logic_error("unsupported icmp predicate");
+                    }
+                    emit({.opcode = MOpcode::J, .operands = {no_block}});
+                    break;
+                }
                 auto cond = materializeOperand(inst.operands.at(0));
                 auto yes_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label);
                 auto no_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(1)).label);
@@ -446,11 +467,32 @@ struct FunctionSelector{
             }
         }
 
+        vector<uint32_t> use_count(function.next_value, 0);
+        for(const auto& block: function.blocks){
+            for(const auto& inst: block.instructions)
+                for(const auto& op: inst.operands)
+                    if(op.kind == IR::OperandKind::Register) use_count[op.number]++;
+            if(block.terminator != nullopt){
+                for(const auto& op: block.terminator->operands)
+                    if(op.kind == IR::OperandKind::Register) use_count[op.number]++;
+            }
+        }
+
         for(size_t i = 0; i < function.blocks.size(); i++){
             current_block = i;
             const auto& block = function.blocks.at(i);
-            for(const auto& inst: block.instructions) lowerInstruction(inst);
-            if(block.terminator != nullopt) lowerTerminator(*block.terminator);
+            const IR::Instruction* fused_icmp = nullptr;
+            size_t lim = block.instructions.size();
+            if(options.fuse_icmp_branch && block.terminator != nullopt && block.terminator->opcode == IR::Opcode::CondBr && 
+                block.instructions.size() && block.instructions.back().opcode == IR::Opcode::ICmp && 
+                block.terminator->operands.at(0).kind == IR::OperandKind::Register && block.instructions.back().result &&
+                block.terminator->operands.at(0).number == block.instructions.back().result->number && 
+                use_count[block.terminator->operands.at(0).number] == 1){
+                fused_icmp = &block.instructions.back();
+                lim = block.instructions.size() - 1;
+            }
+            for(size_t j = 0; j < lim; j++) lowerInstruction(block.instructions.at(j));
+            if(block.terminator != nullopt) lowerTerminator(*block.terminator, fused_icmp);
         }
         return ;
     }
