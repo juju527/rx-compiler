@@ -25,12 +25,14 @@ IR_COMPILER := $(CPP_BUILD_DIR)/rx-compiler-ir
 CODEGEN_COMPILER := $(CPP_BUILD_DIR)/rx-compiler-codegen
 CPP_SOURCES := src/main.cpp $(wildcard src/ast/*.cpp src/semantic/*.cpp)
 IR_SOURCES := $(wildcard src/ir/*.cpp)
+OPT_SOURCES := $(wildcard src/opt/*.cpp)
 CODEGEN_SOURCES := $(wildcard src/codegen/*.cpp)
 CPP_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(CPP_SOURCES) $(GENERATED_SOURCES))
 IR_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(IR_SOURCES))
+OPT_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(OPT_SOURCES))
 CODEGEN_OBJECTS := $(patsubst %.cpp,$(OBJECT_DIR)/%.o,$(CODEGEN_SOURCES))
-CPP_HEADERS := $(wildcard include/ast/*.hpp include/semantic/*.hpp include/ir/*.hpp include/codegen/*.hpp)
-CPP_INCLUDE_FLAGS := -Iinclude -Iinclude/ast -Iinclude/semantic -Iinclude/ir -Iinclude/codegen -I$(GENERATED_DIR)
+CPP_HEADERS := $(wildcard include/ast/*.hpp include/semantic/*.hpp include/ir/*.hpp include/opt/*.hpp include/codegen/*.hpp)
+CPP_INCLUDE_FLAGS := -Iinclude -Iinclude/ast -Iinclude/semantic -Iinclude/ir -Iinclude/opt -Iinclude/codegen -I$(GENERATED_DIR)
 
 ifneq ($(strip $(ANTLR4_RUNTIME_PREFIX)),)
 CPP_INCLUDE_FLAGS += -I$(ANTLR4_RUNTIME_PREFIX)/include/antlr4-runtime
@@ -101,7 +103,7 @@ generate: grammar/Lexer.g4 grammar/Parser.g4
 	    $(GRAMMAR_COPY_DIR)/RxParser.g4
 	cp $(ANTLR_OUTPUT_DIR)/*.cpp $(ANTLR_OUTPUT_DIR)/*.h $(GENERATED_DIR)/
 
-$(COMPILER) $(IR_COMPILER) $(CODEGEN_COMPILER): $(CPP_OBJECTS) $(IR_OBJECTS) $(CODEGEN_OBJECTS) $(ANTLR_RUNTIME_LIB)
+$(COMPILER) $(IR_COMPILER) $(CODEGEN_COMPILER): $(CPP_OBJECTS) $(IR_OBJECTS) $(OPT_OBJECTS) $(CODEGEN_OBJECTS) $(ANTLR_RUNTIME_LIB)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(filter %.o,$^) $(CPP_LINK_FLAGS) $(LDLIBS) -o $@
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile
@@ -118,7 +120,7 @@ $(CPP_BUILD_DIR)/runtime/%.o: $(ANTLR_RUNTIME_DIR)/%.cpp Makefile
 	    -MMD -MP -c $< -o $@
 endif
 
--include $(CPP_OBJECTS:.o=.d) $(IR_OBJECTS:.o=.d) $(CODEGEN_OBJECTS:.o=.d) $(ANTLR_RUNTIME_OBJECTS:.o=.d)
+-include $(CPP_OBJECTS:.o=.d) $(IR_OBJECTS:.o=.d) $(OPT_OBJECTS:.o=.d) $(CODEGEN_OBJECTS:.o=.d) $(ANTLR_RUNTIME_OBJECTS:.o=.d)
 
 run: build
 	@test -n "$(SOURCE)" || { echo 'Usage: make run SOURCE=path/to/file.rx' >&2; exit 2; }

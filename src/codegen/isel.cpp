@@ -1,8 +1,9 @@
 #include "ir.hpp"
 #include "mir.hpp"
 #include "passes.hpp"
-#include <cstdint>
 #include <map>
+#include <cstdint>
+#include <utility>
 #include <stdexcept>
 #include <algorithm>
 
@@ -11,6 +12,7 @@ using std::to_string;
 using std::logic_error;
 using std::max;
 using std::min;
+using std::pair;
 
 namespace rx::Codegen {
 
@@ -41,9 +43,21 @@ struct FunctionSelector{
     vector<uint32_t> param_vregs = {};
     optional<uint32_t> outgoing_frame = nullopt;
 
+    struct PhiCopy {
+        uint32_t dst_vreg;
+        IR::Operand src;
+    };
+    map<pair<IR::BlockId, IR::BlockId>, vector<PhiCopy>> edge_copies = {};
+    uint32_t edge_block_counter = 0;
+
     void emit(MInstruction inst) {
         if(current_block == nullopt) throw logic_error("no current block");
         mfunction.blocks[*current_block].instructions.push_back(std::move(inst));
+        return ;
+    }
+    void emitTo(size_t block, MInstruction inst) {
+        if(block >= mfunction.blocks.size()) throw logic_error("invalid block");
+        mfunction.blocks[block].instructions.push_back(std::move(inst));
         return ;
     }
     
@@ -321,6 +335,7 @@ struct FunctionSelector{
 
     void lowerInstruction(const IR::Instruction& inst){
         switch(inst.opcode){
+            case IR::Opcode::Phi: break;
             case IR::Opcode::Add: case IR::Opcode::Sub: case IR::Opcode::Mul: case IR::Opcode::SDiv: case IR::Opcode::UDiv: case IR::Opcode::SRem: case IR::Opcode::URem: 
             case IR::Opcode::And: case IR::Opcode::Or: case IR::Opcode::Xor: case IR::Opcode::Shl: case IR::Opcode::AShr: case IR::Opcode::LShr:
                 lowerBinary(inst);
@@ -392,18 +407,36 @@ struct FunctionSelector{
         }
     }
 
+    string resolveCondTarget(IR::BlockId from, IR::BlockId to) {
+        auto it = edge_copies.find({from, to});
+        if(it == edge_copies.end() || it->second.empty()) return mfunction.blocks.at(to).label;
+        string target_label = mfunction.blocks.at(to).label;
+        string split_label = ".L." + function.symbol + ".e" + to_string(edge_block_counter++);
+        mfunction.blocks.push_back({.label = split_label});
+        size_t split_idx = mfunction.blocks.size() - 1;
+        emitParallelCopies(split_idx, it->second);
+        emitTo(split_idx, {.opcode = MOpcode::J, .operands = {MOperand::makeBlockLabel(target_label)}});
+        return split_label;
+    }
+
     void lowerTerminator(const IR::Instruction& inst, const IR::Instruction* fused_icmp = nullptr){
         switch(inst.opcode){
             case IR::Opcode::Br:{
-                emit({.opcode = MOpcode::J, .operands = {MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label)}});
+                IR::BlockId to = inst.targets.at(0);
+                auto it =edge_copies.find({*current_block, to});
+                if(it != edge_copies.end() && !it->second.empty()) emitParallelCopies(*current_block, it->second);
+                emit({.opcode = MOpcode::J, .operands = {MOperand::makeBlockLabel(mfunction.blocks.at(to).label)}});
                 break;
             }
             case IR::Opcode::CondBr:{
+                IR::BlockId yes = inst.targets.at(0), no = inst.targets.at(1);
+                string yes_label = resolveCondTarget(*current_block, yes);
+                string no_label = (no == yes) ? yes_label : resolveCondTarget(*current_block, no);
                 if(fused_icmp != nullptr) {
                     auto lhs = materializeOperand(fused_icmp -> operands.at(0));
                     auto rhs = materializeOperand(fused_icmp -> operands.at(1));
-                    auto yes_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label);
-                    auto no_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(1)).label);
+                    auto yes_block = MOperand::makeBlockLabel(yes_label);
+                    auto no_block = MOperand::makeBlockLabel(no_label);
                     switch(fused_icmp -> predicate){
                         case IR::Predicate::EQ: emit({.opcode = MOpcode::Beq, .operands = {lhs, rhs, yes_block}}); break;
                         case IR::Predicate::NE: emit({.opcode = MOpcode::Bne, .operands = {lhs, rhs, yes_block}}); break;
@@ -421,8 +454,8 @@ struct FunctionSelector{
                     break;
                 }
                 auto cond = materializeOperand(inst.operands.at(0));
-                auto yes_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(0)).label);
-                auto no_block = MOperand::makeBlockLabel(mfunction.blocks.at(inst.targets.at(1)).label);
+                auto yes_block = MOperand::makeBlockLabel(yes_label);
+                auto no_block = MOperand::makeBlockLabel(no_label);
                 emit({.opcode = MOpcode::Bne, .operands = {cond, MOperand::makePhysReg(PhysReg::zero), yes_block}});
                 emit({.opcode = MOpcode::J, .operands = {no_block}});
                 break;
@@ -442,6 +475,84 @@ struct FunctionSelector{
             }
             default: throw logic_error("unsupported terminator opcode");
         }
+    }
+
+    void collectPhiCopies() {
+        for(size_t i = 0; i < function.blocks.size(); i++){
+            const auto& block = function.blocks.at(i);
+            for(const auto& inst: block.instructions){
+                if(inst.opcode != IR::Opcode::Phi) continue;
+                uint32_t dst_vreg = getVReg(inst.result -> number);
+                for(size_t j = 0; j < inst.operands.size(); j++)
+                    edge_copies[{inst.targets.at(j), i}].push_back({.dst_vreg = dst_vreg, .src = inst.operands.at(j)});
+            }
+        }
+        return ;
+    }
+
+    void emitParallelCopies(size_t block_idx, const vector<PhiCopy>& copies) {
+        vector<pair<uint32_t, uint32_t>> reg_copies;
+        vector<PhiCopy> non_reg_copies;
+        for(const auto& copy: copies){
+            if(copy.src.kind == IR::OperandKind::Parameter) {
+                auto src_vreg = param_vregs.at(copy.src.number);
+                if(copy.dst_vreg == src_vreg) continue;
+                reg_copies.push_back({copy.dst_vreg, src_vreg});
+            }
+            else if(copy.src.kind == IR::OperandKind::Register && lookupAlloca(copy.src) == nullopt) {
+                auto src_vreg = getVReg(copy.src.number);
+                if(copy.dst_vreg == src_vreg) continue;
+                reg_copies.push_back({copy.dst_vreg, src_vreg});
+            }
+            else non_reg_copies.push_back(copy);
+        }
+
+        map<uint32_t, uint32_t> src_cnt;
+        for(const auto& [dst, src]: reg_copies) src_cnt[src]++;
+        bool progress = true;
+        while(progress){
+            progress = false;
+            for(size_t i = 0; i < reg_copies.size(); i++){
+                auto [dst, src] = reg_copies.at(i);
+                if(src_cnt[dst] == 0){
+                    emitTo(block_idx, {.opcode = MOpcode::Mv, .operands = {MOperand::makeVReg(dst), MOperand::makeVReg(src)}});
+                    src_cnt[src]--;
+                    reg_copies.erase(reg_copies.begin() + i);
+                    progress = true;
+                    break;
+                }
+            }
+            if(!progress && !reg_copies.empty()){
+                auto [dst, src] = reg_copies.back();
+                auto tmp = mfunction.newVReg();
+                emitTo(block_idx, {.opcode = MOpcode::Mv, .operands = {MOperand::makeVReg(tmp), MOperand::makeVReg(dst)}});
+                for(auto& [d, s]: reg_copies) if(s == dst) s = tmp;
+                src_cnt[tmp] = src_cnt[dst]; src_cnt[dst] = 0;
+                progress = true;
+            }
+        }
+
+        for(const auto& copy: non_reg_copies){
+            auto dst = MOperand::makeVReg(copy.dst_vreg);
+            switch(copy.src.kind){
+                case IR::OperandKind::Constant: {
+                    if(copy.src.number == 0) emitTo(block_idx, {.opcode = MOpcode::Mv, .operands = {dst, MOperand::makePhysReg(PhysReg::zero)}});
+                    else emitTo(block_idx, {.opcode = MOpcode::Li, .operands = {dst, MOperand::makeImm(copy.src.number)}});
+                    break;
+                }
+                case IR::OperandKind::Global: {
+                    emitTo(block_idx, {.opcode = MOpcode::La, .operands = {dst, MOperand::makeSymbol(copy.src.symbol)}});
+                    break;
+                }
+                case IR::OperandKind::Register: {
+                    auto fi = lookupAlloca(copy.src);
+                    emitTo(block_idx, {.opcode = MOpcode::AddrOfFrame, .operands = {dst, MOperand::makeFrameIndex(*fi, 0)}});
+                    break;
+                }
+                default: throw logic_error("unsupported operand kind in phi copy");
+            }
+        }
+        return ;
     }
 
     void run() {
@@ -477,6 +588,8 @@ struct FunctionSelector{
                     if(op.kind == IR::OperandKind::Register) use_count[op.number]++;
             }
         }
+
+        collectPhiCopies();
 
         for(size_t i = 0; i < function.blocks.size(); i++){
             current_block = i;

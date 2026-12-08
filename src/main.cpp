@@ -5,6 +5,7 @@
 #include "checker.hpp"
 #include "lower.hpp"
 #include "codegen.hpp"
+#include "opt.hpp"
 
 #include <fstream>
 #include <iostream>
@@ -12,6 +13,7 @@
 
 using std::string;
 
+bool OPT = true;
 int STAGE = 0;
 string OutputFile = "";
 
@@ -67,6 +69,7 @@ int main(int argc, char* argv[]) {
         auto result = checker.run(*rt);
         if (STAGE == 1) return 0;
         auto module = rx::IR::lower(*rt, result);
+        if(OPT) rx::Opt::optimize(module);
         if(STAGE == 2)  {
             std::ostringstream text;
             rx::IR::writeLLVM(module, text);

@@ -57,7 +57,7 @@ enum class Opcode {
     And, Or, Xor, Shl, AShr, LShr,
     ICmp,
     ZExt, Trunc,
-    Call,
+    Call, Phi,
     Br, CondBr, Ret, Unreachable
 };
 // 谓词。

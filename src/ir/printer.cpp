@@ -100,6 +100,13 @@ void writeInstruction(const Module& module, const Instruction& instruction, ostr
         out << ")";
         break;
     }
+    case Opcode::Phi:
+        out << "phi " << typeName(module, instruction.result->type) << " ";
+        for (size_t index = 0; index < instruction.operands.size(); index ++) {
+            if (index) out << ", ";
+            out << "[ " << value(index) << ", %b" << instruction.targets.at(index) << " ]";
+        }
+        break;
     case Opcode::Br:
         out << "br label %b" << instruction.targets.at(0);
         break;
