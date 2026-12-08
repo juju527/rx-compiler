@@ -5,6 +5,14 @@ namespace rx::Opt {
 
 void optimize(IR::Module& module, const OptOptions& options) {
     if(options.mem2reg) for(auto& [name, fn]: module.functions) runMem2Reg(fn);
+    for(auto& [name, fn]: module.functions) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            if (options.sccp) changed |= runSCCP(fn);
+            if (options.simplify_cfg) changed |= runSimplifyCFG(fn);
+        }
+    }
     return ;
 }
 
