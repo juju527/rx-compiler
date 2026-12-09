@@ -9,4 +9,8 @@ bool runSimplifyCFG(IR::Function& fn);
 
 bool runSCCP(IR::Function& fn);
 
+bool runDCE(IR::Function& fn);
+
+bool runDeadFunctionElimination(IR::Module& module);
+
 }

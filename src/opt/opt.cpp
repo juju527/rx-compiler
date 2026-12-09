@@ -11,8 +11,10 @@ void optimize(IR::Module& module, const OptOptions& options) {
             changed = false;
             if (options.sccp) changed |= runSCCP(fn);
             if (options.simplify_cfg) changed |= runSimplifyCFG(fn);
+            if (options.dce) changed |= runDCE(fn);
         }
     }
+    if(options.dead_function_elim) runDeadFunctionElimination(module);
     return ;
 }
 
