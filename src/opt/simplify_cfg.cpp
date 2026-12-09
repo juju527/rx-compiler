@@ -131,7 +131,9 @@ bool mergeSinglePredBlocks(IR::Function& fn) {
                 for(size_t k = 0; k < inst.targets.size(); k++) if(inst.targets[k] == B) inst.targets[k] = A;
             }
         }
-        fn.blocks[B].instructions.clear();fn.blocks[B].terminator = {IR::Opcode::Unreachable};
+        fn.blocks[B].instructions.clear();
+        IR::Instruction unreach;unreach.opcode = IR::Opcode::Unreachable;
+        fn.blocks[B].terminator = std::move(unreach);
         return true;
     }
     return false;
