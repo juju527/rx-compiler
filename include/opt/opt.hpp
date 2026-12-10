@@ -10,6 +10,7 @@ struct OptOptions {
     bool dce = true;
     bool dead_function_elim = true;
     bool instcombine = true;
+    bool inlining = true;
 };
 void optimize(IR::Module& module, const OptOptions& options = {});
 
