@@ -13,4 +13,6 @@ bool runDCE(IR::Function& fn);
 
 bool runDeadFunctionElimination(IR::Module& module);
 
+bool runInstCombine(IR::Function& fn);
+
 }

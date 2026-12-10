@@ -9,6 +9,7 @@ struct OptOptions {
     bool sccp = true;
     bool dce = true;
     bool dead_function_elim = true;
+    bool instcombine = true;
 };
 void optimize(IR::Module& module, const OptOptions& options = {});
 

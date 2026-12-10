@@ -10,6 +10,7 @@ void optimize(IR::Module& module, const OptOptions& options) {
         while (changed) {
             changed = false;
             if (options.sccp) changed |= runSCCP(fn);
+            if (options.instcombine) changed |= runInstCombine(fn);
             if (options.simplify_cfg) changed |= runSimplifyCFG(fn);
             if (options.dce) changed |= runDCE(fn);
         }
