@@ -46,7 +46,7 @@ struct Operand {
     //Constant: Value, Register: SSA value number, Parameter: parameter index
     uint32_t number = 0;
     //Global
-    string symbol;
+    string symbol = "";
 };
 Operand constant(TypeId type, uint32_t bits);
 Operand global(string symbol);

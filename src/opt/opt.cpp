@@ -4,7 +4,9 @@
 namespace rx::Opt {
 
 void optimize(IR::Module& module, const OptOptions& options) {
+    bool again = false;
     do {
+        again = false;
         if(options.mem2reg) for(auto& [name, fn]: module.functions) runMem2Reg(fn);
         for(auto& [name, fn]: module.functions) {
             bool changed = true;
@@ -17,7 +19,9 @@ void optimize(IR::Module& module, const OptOptions& options) {
             }
         }
         if(options.dead_function_elim) runDeadFunctionElimination(module);
-    }while(options.inlining && runInline(module));
+        if(options.inlining) again = runInline(module);
+        if(!again && options.sroa) for (auto& [name, fn] : module.functions) again |= runSROA(module, fn);
+    }while(again);
     return ;
 }
 

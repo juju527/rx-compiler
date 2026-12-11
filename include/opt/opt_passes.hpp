@@ -17,4 +17,6 @@ bool runInstCombine(IR::Function& fn);
 
 bool runInline(IR::Module& module);
 
+bool runSROA(IR::Module& module, IR::Function& fn);
+
 }
