@@ -1,6 +1,7 @@
 #include "ir.hpp"
 #include "mir.hpp"
 #include "passes.hpp"
+#include <bit>
 #include <map>
 #include <cstdint>
 #include <utility>
@@ -103,6 +104,96 @@ struct FunctionSelector{
         }
     }
 
+    bool tryLowerConstMul(MOperand dst, MOperand lhs, uint32_t c) {
+        if(c == 0) {
+            emit({.opcode = MOpcode::Mv, .operands = {dst, MOperand::makePhysReg(PhysReg::zero)}});
+            return true;
+        }
+        if(c == 1) {
+            emit({.opcode = MOpcode::Mv, .operands = {dst, lhs}});
+            return true;
+        }
+        if(c == 0xFFFFFFFFu) {
+            emit({.opcode = MOpcode::Sub, .operands = {dst, MOperand::makePhysReg(PhysReg::zero), lhs}});
+            return true;
+        }
+        if(std::has_single_bit(c)) {
+            uint32_t shift = std::countr_zero(c);
+            emit({.opcode = MOpcode::Slli, .operands = {dst, lhs, MOperand::makeImm(shift)}});
+            return true;
+        }
+        
+        uint32_t neg = 0u - c;
+        if(std::has_single_bit(neg)) {
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Slli, .operands = {t1, lhs, MOperand::makeImm(std::countr_zero(neg))}});
+            emit({.opcode = MOpcode::Sub, .operands = {dst, MOperand::makePhysReg(PhysReg::zero), t1}});
+            return true;
+        }
+        if(neg != 0xFFFFFFFFu && std::has_single_bit(neg + 1)) {
+            auto k = std::countr_zero(neg + 1);
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Slli, .operands = {t1, lhs, MOperand::makeImm(k)}});
+            emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, t1}});
+            return true;
+        }
+
+        auto m = std::countr_zero(c);
+        auto odd = c >> m;
+        if(std::has_single_bit(odd - 1)) {
+            auto k = std::countr_zero(odd - 1);
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Slli, .operands = {t1, lhs, MOperand::makeImm(k)}});
+            if(m == 0) emit({.opcode = MOpcode::Add, .operands = {dst, t1, lhs}});
+            else {
+                auto t2 = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Add, .operands ={t2, t1, lhs}});
+                emit({.opcode = MOpcode::Slli, .operands = {dst, t2, MOperand::makeImm(m)}});
+            }
+            return true;
+        }
+        if(odd != 0xFFFFFFFFu && std::has_single_bit(odd + 1)) {
+            auto k = std::countr_zero(odd + 1);
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Slli, .operands = {t1, lhs, MOperand::makeImm(k)}});
+            if(m == 0) emit({.opcode = MOpcode::Sub, .operands = {dst, t1, lhs}});
+            else {
+                auto t2 = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Sub, .operands ={t2, t1, lhs}});
+                emit({.opcode = MOpcode::Slli, .operands = {dst, t2, MOperand::makeImm(m)}});
+            }
+            return true;
+        }
+        
+        if(std::has_single_bit(neg - 1)) {
+            auto k = std::countr_zero(neg - 1);
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            auto t2 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Slli, .operands = {t1, lhs, MOperand::makeImm(k)}});
+            emit({.opcode = MOpcode::Add, .operands ={t2, t1, lhs}});
+            emit({.opcode = MOpcode::Sub, .operands = {dst, MOperand::makePhysReg(PhysReg::zero), t2}});
+            return true;
+        }
+        
+
+        if(m == 0 && std::popcount(c) == 3) {
+            auto rest = c ^ 1u;
+            auto b1 = std::countr_zero(rest);
+            rest &= rest - 1;
+            auto b2 = std::countr_zero(rest);
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            auto t2 = MOperand::makeVReg(mfunction.newVReg());
+            auto t3 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Slli, .operands = {t1, lhs, MOperand::makeImm(b1)}});
+            emit({.opcode = MOpcode::Add, .operands ={t2, t1, lhs}});
+            emit({.opcode = MOpcode::Slli, .operands = {t3, lhs, MOperand::makeImm(b2)}});
+            emit({.opcode = MOpcode::Add, .operands ={dst, t2, t3}});
+            return true;
+        }
+
+        return false;
+    }
+
     void lowerBinary(const IR::Instruction& inst) {
         if(!inst.result) throw logic_error("binary instruction has no result");
         auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
@@ -137,11 +228,18 @@ struct FunctionSelector{
                 emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, rhs}});
                 break;
             }
-            case IR::Opcode::Mul: case IR::Opcode::SDiv: case IR::Opcode::UDiv: case IR::Opcode::SRem: case IR::Opcode::URem:{
+            case IR::Opcode::Mul: {
+                if(inst.result->type == IR::I32 && rhs_op.kind == IR::OperandKind::Constant) {
+                    if(tryLowerConstMul(dst, lhs, rhs_op.number)) break;
+                }
+                auto rhs = materializeOperand(rhs_op);
+                emit({.opcode = MOpcode::Mul, .operands = {dst, lhs, rhs}});
+                break;
+            }
+            case IR::Opcode::SDiv: case IR::Opcode::UDiv: case IR::Opcode::SRem: case IR::Opcode::URem:{
                 auto rhs = materializeOperand(rhs_op);
                 MOpcode opcode;
                 switch(inst.opcode){
-                    case IR::Opcode::Mul: opcode = MOpcode::Mul; break;
                     case IR::Opcode::SDiv: opcode = MOpcode::Div; break;
                     case IR::Opcode::UDiv: opcode = MOpcode::Divu; break;
                     case IR::Opcode::SRem: opcode = MOpcode::Rem; break;
@@ -176,25 +274,68 @@ struct FunctionSelector{
         if(!inst.result) throw logic_error("icmp instruction has no result");
         auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
         auto lhs = materializeOperand(inst.operands.at(0));
-        auto rhs = materializeOperand(inst.operands.at(1));
+        auto rhs_op = inst.operands.at(1);
+        bool rhs_is_zero = (rhs_op.kind == IR::OperandKind::Constant && rhs_op.number == 0);
+        bool rhs_imm12 = (rhs_op.kind == IR::OperandKind::Constant && fitsImm12(int32_t(rhs_op.number)));
         switch(inst.predicate){
             case IR::Predicate::EQ:{
+                if(rhs_is_zero) {
+                    emit({.opcode = MOpcode::Seqz, .operands = {dst, lhs}});
+                    break;
+                }
                 auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                if(rhs_imm12) {
+                    emit({.opcode = MOpcode::Xori, .operands = {tmp, lhs, MOperand::makeImm(rhs_op.number)}});
+                    emit({.opcode = MOpcode::Seqz, .operands = {dst, tmp}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
                 emit({.opcode = MOpcode::Xor, .operands = {tmp, lhs, rhs}});
                 emit({.opcode = MOpcode::Seqz, .operands = {dst, tmp}});
                 break;
             }
             case IR::Predicate::NE: {
+                if(rhs_is_zero) {
+                    emit({.opcode = MOpcode::Snez, .operands = {dst, lhs}});
+                    break;
+                }
                 auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                if(rhs_imm12) {
+                    emit({.opcode = MOpcode::Xori, .operands = {tmp, lhs, MOperand::makeImm(rhs_op.number)}});
+                    emit({.opcode = MOpcode::Snez, .operands = {dst, tmp}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
                 emit({.opcode = MOpcode::Xor, .operands = {tmp, lhs, rhs}});
                 emit({.opcode = MOpcode::Snez, .operands = {dst, tmp}});
                 break;
             }
-            case IR::Predicate::SLT: emit({.opcode = MOpcode::Slt, .operands = {dst, lhs, rhs}}); break;
-            case IR::Predicate::SGT: emit({.opcode = MOpcode::Slt, .operands = {dst, rhs, lhs}}); break;
-            case IR::Predicate::ULT: emit({.opcode = MOpcode::Sltu, .operands = {dst, lhs, rhs}}); break;
-            case IR::Predicate::UGT: emit({.opcode = MOpcode::Sltu, .operands = {dst, rhs, lhs}}); break;
+            case IR::Predicate::SLT: {
+                if(rhs_imm12) {
+                    emit({.opcode = MOpcode::Slti, .operands = {dst, lhs, MOperand::makeImm(rhs_op.number)}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
+                emit({.opcode = MOpcode::Slt, .operands = {dst, lhs, rhs}}); break;
+            }
+            case IR::Predicate::SGT: {
+                auto rhs = materializeOperand(rhs_op);
+                emit({.opcode = MOpcode::Slt, .operands = {dst, rhs, lhs}}); break;
+            }
+            case IR::Predicate::ULT: {
+                if(rhs_imm12) {
+                    emit({.opcode = MOpcode::Sltiu, .operands = {dst, lhs, MOperand::makeImm(rhs_op.number)}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
+                emit({.opcode = MOpcode::Sltu, .operands = {dst, lhs, rhs}}); break;
+            }
+            case IR::Predicate::UGT: {
+                auto rhs = materializeOperand(rhs_op);
+                emit({.opcode = MOpcode::Sltu, .operands = {dst, rhs, lhs}}); break;
+            }
             case IR::Predicate::SLE:{
+                auto rhs = materializeOperand(rhs_op);
                 auto tmp = MOperand::makeVReg(mfunction.newVReg());
                 emit({.opcode = MOpcode::Slt, .operands = {tmp, rhs, lhs}});
                 emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
@@ -202,11 +343,18 @@ struct FunctionSelector{
             }
             case IR::Predicate::SGE:{
                 auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                if(rhs_imm12) {
+                    emit({.opcode = MOpcode::Slti, .operands = {tmp, lhs, MOperand::makeImm(rhs_op.number)}});
+                    emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
                 emit({.opcode = MOpcode::Slt, .operands = {tmp, lhs, rhs}});
                 emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
                 break;
             }
             case IR::Predicate::ULE:{
+                auto rhs = materializeOperand(rhs_op);
                 auto tmp = MOperand::makeVReg(mfunction.newVReg());
                 emit({.opcode = MOpcode::Sltu, .operands = {tmp, rhs, lhs}});
                 emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
@@ -214,6 +362,12 @@ struct FunctionSelector{
             }
             case IR::Predicate::UGE:{
                 auto tmp = MOperand::makeVReg(mfunction.newVReg());
+                if(rhs_imm12) {
+                    emit({.opcode = MOpcode::Sltiu, .operands = {tmp, lhs, MOperand::makeImm(rhs_op.number)}});
+                    emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
+                    break;
+                }
+                auto rhs = materializeOperand(rhs_op);
                 emit({.opcode = MOpcode::Sltu, .operands = {tmp, lhs, rhs}});
                 emit({.opcode = MOpcode::Xori, .operands = {dst, tmp, MOperand::makeImm(1)}});
                 break;

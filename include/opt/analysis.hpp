@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <set>
 
+using std::set;
 using std::vector;
 
 namespace rx::Opt {
@@ -34,5 +36,21 @@ struct DomTree {
 
 CFGInfo buildCFG(const IR::Function& fn);
 DomTree buildDomTree(const CFGInfo& cfg);
+
+struct Loop {
+    static constexpr size_t kNoLoop = ~size_t(0);
+    IR::BlockId header = 0;
+    vector<IR::BlockId> latches;// 回跳块
+    vector<IR::BlockId> blocks;
+    set<IR::BlockId> block_set;
+    size_t parent = kNoLoop;
+    vector<size_t> children;
+    size_t depth = 1;
+};
+struct LoopInfo {
+    vector<Loop> loops;
+    vector<size_t> block_depth;
+};
+LoopInfo buildLoopInfo(const CFGInfo& cfg, const DomTree& dom);
 
 }

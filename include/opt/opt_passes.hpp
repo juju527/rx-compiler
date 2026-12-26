@@ -19,4 +19,8 @@ bool runInline(IR::Module& module);
 
 bool runSROA(IR::Module& module, IR::Function& fn);
 
+bool runGVN(IR::Function& fn);
+
+bool runLICM(IR::Function& fn);
+
 }

@@ -15,6 +15,8 @@ void optimize(IR::Module& module, const OptOptions& options) {
                 if (options.sccp) changed |= runSCCP(fn);
                 if (options.instcombine) changed |= runInstCombine(fn);
                 if (options.simplify_cfg) changed |= runSimplifyCFG(fn);
+                if (options.gvn) changed |= runGVN(fn);
+                if (options.licm) changed |= runLICM(fn);
                 if (options.dce) changed |= runDCE(fn);
             }
         }

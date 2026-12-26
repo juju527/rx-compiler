@@ -1,8 +1,12 @@
 #include "analysis.hpp"
 #include "ir.hpp"
+#include <map>
 #include <algorithm>
 #include <stdexcept>
 #include <functional>
+
+using std::map;
+using std::max;
 
 namespace rx::Opt {
 
@@ -97,6 +101,67 @@ DomTree buildDomTree(const CFGInfo& cfg) {
     }
 
     return dom;
+}
+
+LoopInfo buildLoopInfo(const CFGInfo& cfg, const DomTree& dom) {
+    LoopInfo info;
+    size_t n = cfg.succs.size();
+    if(n == 0) return info;
+    info.block_depth.assign(n, 0);
+    map<IR::BlockId, size_t> header_to_idx;
+    for(auto u :cfg.rpo) {
+        for(auto h : cfg.succs[u]) {
+            if(dom.dominates(h, u)) {
+                auto it =header_to_idx.find(h);
+                size_t idx;
+                if(it == header_to_idx.end()) info.loops.push_back({.header = h}), idx = info.loops.size() - 1, header_to_idx[h] = idx;
+                else idx = it->second;
+                info.loops[idx].latches.push_back(u);
+            }
+        }
+    }
+    for(auto& loop : info.loops) {
+        loop.block_set.insert(loop.header);
+        vector<IR::BlockId> worklist;
+        for(auto u : loop.latches) if(loop.block_set.insert(u).second) worklist.push_back(u);
+        while(worklist.size()) {
+            auto cur = worklist.back();
+            worklist.pop_back();
+            for(auto p : cfg.preds[cur]) {
+                if(!cfg.reachable(p)) continue;
+                if(loop.block_set.insert(p).second) worklist.push_back(p);
+            }
+        }
+        loop.blocks.assign(loop.block_set.begin(), loop.block_set.end());
+        std::sort(loop.blocks.begin(), loop.blocks.end(), [&](IR::BlockId a, IR::BlockId b) {return cfg.rpo_index[a] < cfg.rpo_index[b];});
+    }
+
+    for(size_t i = 0; i < info.loops.size(); i++) {
+        auto& loop = info.loops[i];
+        size_t p = Loop::kNoLoop;
+        for(size_t j = 0; j < info.loops.size(); j++) {
+            if(i == j) continue;
+            auto& other = info.loops[j];
+            if(!other.block_set.count(loop.header)) continue;
+            if(other.blocks.size() <= loop.blocks.size()) continue;
+            if(p == Loop::kNoLoop || info.loops[p].blocks.size() > other.blocks.size()) p = j;
+        }
+        loop.parent = p;
+        if(p != Loop::kNoLoop) info.loops[p].children.push_back(i);
+    }
+
+    for(size_t i = 0; i < info.loops.size(); i++) {
+        auto& loop = info.loops[i];
+        size_t dep = 0, x = i;
+        while(x != Loop::kNoLoop) x = info.loops[x].parent, dep++;
+        loop.depth = dep;
+    }
+    for(size_t i = 0; i < info.loops.size(); i++) {
+        auto& loop = info.loops[i];
+        for(auto b : loop.blocks) info.block_depth[b] = max(info.block_depth[b], loop.depth);
+    }
+
+    return info;
 }
 
 }

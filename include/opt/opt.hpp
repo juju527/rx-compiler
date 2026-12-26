@@ -12,6 +12,8 @@ struct OptOptions {
     bool instcombine = true;
     bool inlining = true;
     bool sroa = true;
+    bool gvn = true;
+    bool licm = true;
 };
 void optimize(IR::Module& module, const OptOptions& options = {});
 

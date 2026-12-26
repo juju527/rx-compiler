@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <functional>
 #include <optional>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <queue>
@@ -58,14 +59,19 @@ AllocationPlan buildSpillAllPlan(MFunction& fn) {
     return plan;
 }
 
+constexpr size_t kInvalid = ~size_t(0);
 struct CFGInfo {
-    vector<vector<size_t>> succs;
-    vector<size_t> order;
+    vector<vector<size_t>> succs, preds;
+    vector<size_t> order, rpo;
+    vector<int> rpo_index;
+    bool reachable(size_t b) const {return b < rpo_index.size() && rpo_index[b] != -1;}
 };
 
 bool isConditionalBranch(MOpcode op) { return op == MOpcode::Beq || op == MOpcode::Bne || op == MOpcode::Blt || op == MOpcode::Bge || op == MOpcode::Bltu || op == MOpcode::Bgeu;}
 
-vector<vector<size_t>> buildSuccs(const MFunction& fn) {
+CFGInfo buildCFG(const MFunction& fn) {
+    CFGInfo cfg;
+    if (fn.blocks.size() == 0) return cfg;
     map<string, size_t> label_to_idx = {};
     for(size_t i = 0; i < fn.blocks.size(); i++) label_to_idx[fn.blocks[i].label] = i;
     vector<vector<size_t>> succs(fn.blocks.size());
@@ -84,11 +90,7 @@ vector<vector<size_t>> buildSuccs(const MFunction& fn) {
             else if(isConditionalBranch(inst.opcode)) add_edge(i, inst.operands[2]);
         }
     }
-    return succs;
-}
-
-vector<size_t> computeBlockOrder(size_t num_blocks, const vector<vector<size_t>>& succs) {
-    if(num_blocks == 0) return {};
+    size_t num_blocks = fn.blocks.size();
     vector<uint8_t> visited(num_blocks, 0);
     vector<size_t> order;order.reserve(num_blocks);
     std::function<void(size_t)> dfs = [&](size_t idx) {
@@ -99,8 +101,73 @@ vector<size_t> computeBlockOrder(size_t num_blocks, const vector<vector<size_t>>
     };
     dfs(0);
     std::reverse(order.begin(), order.end());
+    cfg.rpo = order;
     for(size_t i = 0; i < num_blocks; i++) if(!visited[i]) order.push_back(i);
-    return order;
+
+    cfg.rpo_index.resize(num_blocks, -1);
+    for(size_t i = 0; i < cfg.rpo.size(); i++) cfg.rpo_index[cfg.rpo[i]] = i;
+
+    cfg.succs = std::move(succs);
+    cfg.preds.resize(num_blocks);
+    for(size_t i = 0; i < num_blocks; i++)
+        for(size_t s : cfg.succs[i])
+            cfg.preds[s].push_back(i);
+    cfg.order = std::move(order);
+    return cfg;
+}
+
+vector<size_t> computeBlockDepth(const CFGInfo& cfg) {
+    size_t n = cfg.succs.size();
+    vector<size_t> idom(n, kInvalid);
+    if (n == 0) return {};
+    idom[0] = 0;
+    auto lca = [&](IR::BlockId b1, IR::BlockId b2) {
+        while(b1 != b2) {
+            while(cfg.rpo_index[b1] > cfg.rpo_index[b2]) b1 = idom[b1];
+            while(cfg.rpo_index[b2] > cfg.rpo_index[b1]) b2 = idom[b2];
+        }
+        return b1;
+    };
+    bool changed = true;
+    while(changed) {
+        changed = false;
+        for(size_t i = 1; i < cfg.rpo.size(); i++) {
+            IR::BlockId b = cfg.rpo[i];
+            IR::BlockId new_idom = kInvalid;
+            for(auto p : cfg.preds[b]) {
+                if(idom[p] == kInvalid) continue;
+                if(new_idom == kInvalid) new_idom = p;
+                else new_idom = lca(new_idom, p);
+            }
+            if(idom[b] != new_idom) changed = true, idom[b] = new_idom;
+        }
+    }
+    auto dominates = [&](IR::BlockId h, IR::BlockId u) {
+        while(cfg.rpo_index[u] > cfg.rpo_index[h]) u = idom[u];
+        return u == h;
+    };
+    map<size_t, vector<size_t>> header_latches;
+    for(auto u : cfg.rpo)
+        for(auto h : cfg.succs[u])
+            if(dominates(h, u))
+                header_latches[h].push_back(u);
+    vector<size_t> block_depth(n, 0);
+    for(auto& [header, latches] : header_latches) {
+        vector<uint8_t> in(n, 0);
+        vector<size_t> worklist;
+        in[header] = 1;
+        for(auto u:latches) if(!in[u]) in[u] = 1, worklist.push_back(u);
+        while(worklist.size()) {
+            auto cur = worklist.back();
+            worklist.pop_back();
+            for(auto p : cfg.preds[cur]) {
+                if(!cfg.reachable(p)) continue;
+                if(!in[p]) in[p] = 1, worklist.push_back(p);
+            }
+        }
+        for(size_t i = 0; i < n; i++) if(in[i]) block_depth[i]++;
+    }
+    return block_depth;
 }
 
 struct BitSet {
@@ -176,6 +243,7 @@ struct LiveInterval {
     uint32_t vreg = 0, start = 0, end = 0;
     bool cross_call = false;
     optional<PhysReg> hint = nullopt;
+    uint64_t weight = 0;
     bool operator<(const LiveInterval& other) const {return start == other.start ? end == other.end ? vreg < other.vreg : end < other.end : start < other.start;}
 };
 
@@ -186,7 +254,9 @@ struct IntervalInfo { vector<LiveInterval> intervals; FixedRanges fixed; };
 bool isArgReg(PhysReg reg) {return reg >= PhysReg::a0 && reg <= PhysReg::a7;}
 uint8_t argRegIndex(PhysReg reg) {return static_cast<uint8_t>(reg) - static_cast<uint8_t>(PhysReg::a0);}
 
-IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const LivenessInfo& liveness) {
+IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const LivenessInfo& liveness, const vector<size_t>& block_depth) {
+    vector<uint64_t> weights(fn.next_vreg, 0);
+
     vector<LiveInterval> range(fn.next_vreg);
     vector<uint8_t> valid(fn.next_vreg, 0);
     
@@ -200,6 +270,8 @@ IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const Liven
     FixedRanges fixed;
     vector<optional<PhysReg>> hints(fn.next_vreg, nullopt);
     for(auto b: cfg.order) {
+        uint32_t d = min(block_depth[b], (size_t)10);
+        uint64_t step_w = 1ull << (d * 5);
         const auto& block = fn.blocks[b];
         uint32_t block_start = pos;
         array<optional<uint32_t>, 8> open_start;
@@ -211,7 +283,7 @@ IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const Liven
             const auto roles = operandRoles(inst.opcode);
             for(size_t idx : roles.uses) {
                 const MOperand& op = inst.operands[idx];
-                if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos);
+                if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos), weights[op.vreg] += step_w;
                 else if(op.kind == MOperand::Kind::PhysReg && isArgReg(op.preg)) {
                     uint8_t arg_idx = argRegIndex(op.preg);
                     if(open_start[arg_idx]) {
@@ -223,7 +295,7 @@ IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const Liven
             }
             if(roles.def) {
                 const MOperand& op = inst.operands[*roles.def];
-                if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos);
+                if(op.kind == MOperand::Kind::VReg) extend(op.vreg, inst_pos), weights[op.vreg] += step_w;
                 else if(op.kind == MOperand::Kind::PhysReg && isArgReg(op.preg)) open_start[argRegIndex(op.preg)] = inst_pos;
             }
 
@@ -257,7 +329,7 @@ IntervalInfo buildIntervals(const MFunction& fn, const CFGInfo& cfg, const Liven
         auto it = std::lower_bound(call_positions.begin(), call_positions.end(), range[i].start);
         bool cross = false;
         if(it != call_positions.end() && *it <= range[i].end) cross = true;
-        intervals.push_back({range[i].vreg, range[i].start, range[i].end, cross, hints[i]});
+        intervals.push_back({range[i].vreg, range[i].start, range[i].end, cross, hints[i], weights[i]});
     }
     std::sort(intervals.begin(), intervals.end());
     return {std::move(intervals), std::move(fixed)};
@@ -288,6 +360,10 @@ vector<size_t> linearScanRegisters(const IntervalInfo& info, AllocationPlan& pla
     };
     for(size_t i = 0; i < kCallerRegs.size(); i++) free_mask |= regBit(kCallerRegs[i]);
     for(size_t i = 0; i < kCalleeRegs.size(); i++) free_mask |= regBit(kCalleeRegs[i]);
+
+    auto isCheaperToSpill = [&](const LiveInterval& a, const LiveInterval& b) {
+        return a.weight < b.weight || (a.weight == b.weight && a.end > b.end);
+    };
 
     for(size_t i = 0; i < intervals.size(); i++) {
         const auto& cur = intervals[i];
@@ -320,9 +396,9 @@ vector<size_t> linearScanRegisters(const IntervalInfo& info, AllocationPlan& pla
             PhysReg preg = plan[cand.vreg].preg;
             if(cur.cross_call && !isCalleeSaved(preg)) continue;
             if(conflictsFixed(cur, preg, fixed)) continue;
-            if(!victim_pos || cand.end > intervals[active[*victim_pos]].end) victim_pos = j;
+            if(!victim_pos || isCheaperToSpill(cand, intervals[active[*victim_pos]])) victim_pos = j;
         }
-        if(victim_pos != nullopt && intervals[active[*victim_pos]].end > cur.end) {
+        if(victim_pos != nullopt && isCheaperToSpill(intervals[active[*victim_pos]], cur)) {
             size_t victim_idx = active[*victim_pos];
             PhysReg preg = plan[intervals[victim_idx].vreg].preg;
             plan[intervals[victim_idx].vreg] = {};
@@ -336,12 +412,34 @@ vector<size_t> linearScanRegisters(const IntervalInfo& info, AllocationPlan& pla
     return spill;
 }
 
+vector<optional<uint32_t>> collectIncomingArgs(const MFunction& fn) {
+    vector<uint32_t> def_count(fn.next_vreg, 0);
+    vector<optional<uint32_t>> incoming_fi(fn.next_vreg, nullopt);
+    for(const auto& block : fn.blocks) {
+        for(const auto& inst : block.instructions) {
+            auto roles = operandRoles(inst.opcode);
+            if(roles.def && inst.operands[*roles.def].kind == MOperand::Kind::VReg) 
+                def_count[inst.operands[*roles.def].vreg]++;
+            if(inst.opcode == MOpcode::LoadFrame && inst.operands[1].kind == MOperand::Kind::FrameIndex && inst.operands[1].imm == 0 
+            && inst.mem_bytes == 4 && fn.frames.at(inst.operands[1].frame_index).kind == FrameObject::Kind::IncomingArg)
+                incoming_fi[inst.operands[0].vreg] = inst.operands[1].frame_index;
+        }
+    }
+    for(size_t i = 0; i < fn.next_vreg; i++) if(def_count[i] != 1) incoming_fi[i] = nullopt;
+    return incoming_fi;
+}
+
 void assignSpillSlots(MFunction& fn, const vector<LiveInterval>& intervals, vector<size_t>& spilled, AllocationPlan& plan) {
+    auto incoming_fi = collectIncomingArgs(fn);
     std::sort(spilled.begin(), spilled.end());
     vector<uint32_t> free_slots;
     std::priority_queue<pair<uint32_t, uint32_t>, vector<pair<uint32_t, uint32_t>>, std::greater<>> active_spills;
     for(auto idx : spilled) {
         const auto& cur = intervals[idx];
+        if(incoming_fi[cur.vreg] != nullopt) {
+            plan[cur.vreg] = VRegLocation::makeSpill(*incoming_fi[cur.vreg]);
+            continue;
+        }
         while(!active_spills.empty() && active_spills.top().first <= cur.start) {
             free_slots.push_back(active_spills.top().second);
             active_spills.pop();
@@ -361,6 +459,12 @@ void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
         vector<MInstruction> rewritten;
         rewritten.reserve(block.instructions.size() * 2);
         for(const auto& inst : block.instructions) {
+            if(inst.opcode == MOpcode::LoadFrame && 
+                inst.operands[0].kind == MOperand::Kind::VReg && inst.operands[1].kind == MOperand::Kind::FrameIndex && 
+                inst.operands[1].imm == 0 && inst.mem_bytes == 4) {
+                auto tmp = plan.at(inst.operands[0].vreg);
+                if(tmp.kind == VRegLocation::Kind::Spill && tmp.frame_index == inst.operands[1].frame_index)continue;
+            }
             const auto roles = operandRoles(inst.opcode);
             auto newinst = inst;
 
@@ -430,10 +534,10 @@ void runSpillAllRegAlloc(MFunction& fn) {
 }
 
 void runLinearScanRegAlloc(MFunction& fn) {
-    auto succs = buildSuccs(fn);
-    auto cfg = CFGInfo{succs, computeBlockOrder(fn.blocks.size(), succs)};
+    auto cfg = buildCFG(fn);
     auto liveness = computeLiveness(fn, cfg);
-    auto info = buildIntervals(fn, cfg, liveness);
+    auto block_depth = computeBlockDepth(cfg);
+    auto info = buildIntervals(fn, cfg, liveness, block_depth);
     AllocationPlan plan(fn.next_vreg);
     auto spilled = linearScanRegisters(info, plan);
     assignSpillSlots(fn, info.intervals, spilled, plan);
