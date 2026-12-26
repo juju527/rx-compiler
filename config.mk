@@ -4,7 +4,7 @@
 # Optional: build your compiler once before testing. Leave empty if prebuilt.
 # {runtime} will be linked into every program.
 # Write shared runtime assembly there if your IR/CODEGEN output references it.
-BUILD = $(MAKE) -j2 build
+BUILD = $(MAKE) -j4 build CXXFLAGS='-std=c++20 -O0'
 
 # Required for semantic tests: exit 0 to accept {source}, 1 to reject it.
 # Keep this command usable when config.mk is loaded without the root Makefile.
