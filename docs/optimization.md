@@ -1,9 +1,9 @@
 # Optimization 阶段总体架构与实施路线图
 
-本文规划 Rx 编译器（目标架构 RV32IM / ILP32，模拟器 REIMU，C++20）第 16 周 Optimization 阶段的整体架构、IR 扩展契约、关键正确性边界与分阶段里程碑路线图（O1–O9）。
+本文规划 Rx 编译器（目标架构 RV32IM / ILP32，模拟器 REIMU，C++20）第 16 周 Optimization 阶段的整体架构、IR 扩展契约、关键正确性边界与分阶段里程碑路线图（O1–O10）。
 
 > [!NOTE]
-> **命名空间与目录约定**：沿用仓库既有代码命名（[ir.hpp](../include/ir/ir.hpp) 为 `rx::IR`，[codegen.hpp](../include/codegen/codegen.hpp) 为 `rx::Codegen`），中端优化层建议置于独立的 `rx::opt` 命名空间（`include/opt/`、`src/opt/`）。`rx::opt` 仅消费并原地改写 `rx::IR::Module`，不回读 AST / Semantic / ANTLR 对象；且始终维持 `rx::IR::writeLLVM` 产出可被 Clang 22 编译通过的合法 LLVM IR，以便作为差分测试预言机。
+> 中端 [rx::Opt](../src/opt/opt.cpp) 原地改写 [rx::IR::Module](../include/ir/ir.hpp)，不回读 AST 或语义分析对象。优化后的 IR 既可以由 `writeLLVM` 输出给 Clang 做差分验证，也可以直接交给 [rx::Codegen](../src/codegen/codegen.cpp) 生成 RV32IM 汇编。
 
 > [!IMPORTANT]
 > **工程迭代纪律**：每完成一个小步，必须满足“全量回归 100% 全绿 + 对比真实 REIMU 周期收益”方可推进下一项优化；严禁在未校验正确性的情况下堆砌无实测收益的复杂 Pass。
@@ -25,7 +25,7 @@
 | **5. 除法模数优化** | 2 的幂次移位/掩码 + 非 2 的幂常量 Granlund-Montgomery 魔数乘法，覆盖正负/无符号边界 | `src/codegen/isel.cpp` + `mir/emit` |
 
 > [!NOTE]
-> **范围调整说明**：因课程要求调整，且经实测扫描 13 道 `official:optimization` 基准题优化后均不含尾递归，**已移除尾递归优化（TRE）**；O7–O9 阶段全力聚焦于将 13 题等权对标 Rust 的几何平均得分推进至 `1.00–1.20+`。
+> [request.md](../request.md) 仍列有尾递归优化（TRE）。本路线沿用原文档记录的课程要求调整，不再单列 TRE。13 道公开优化题经现有优化后也未发现可消除的尾递归。O9 处理递归叶子提前返回时的栈帧开销。
 
 ### 1.2 REIMU 硬件与周期权重模型（实码核对）
 
@@ -100,48 +100,38 @@
 
 ## 3. 总体架构、IR 扩展契约与工程接入
 
-### 3.1 总体编译与优化流水线
+### 3.1 当前流水线与 O7–O9 接入顺序
+
+[中端入口](../src/opt/opt.cpp) 和 [后端入口](../src/codegen/codegen.cpp) 的执行顺序如下。方括号标出 §5 计划接入的位置，编号对应实验步骤。O7 起点已包含块布局和步骤 00 的 GEP 修复。
 
 ```text
-Rx 源码 → AST → Semantic → rx::IR::lower
-                                 │
-                                 ▼
-                       rx::IR::Module (含 Alloca)
-                                 │
-      ┌──────────────────────────┴──────────────────────────┐
-      ▼ (若启用 --stage ir --opt 或 --stage optimization)    │ (若 --stage codegen / --no-opt)
-rx::opt::optimize(IR::Module, OptOptions)                   │
-  ├─ IR::verify (每个 Pass 后调试校验)                       │
-  ├─ 阶段 A: SimplifyCFG → mem2reg → SCCP/InstCombine/DCE   │
-  ├─ 阶段 B: Inline(含 rx.rt.equal) → 小memmove/SROA
-  ├─ 阶段 C: 二次 mem2reg → SimplifyCFG/SCCP/GVN/LICM/DCE
-  ├─ 阶段 D (O7–O9): Loop Rotation → If-Conversion (Select) → LocalMem (Store->Load) → Loop Unroll
-  └─ 输出合法 SSA IR（可交 Clang 22 跑黄金对照）             │
-      └──────────────────────────┬──────────────────────────┘
-                                 ▼
-                  rx::Codegen::compile(IR::Module)
-                    ├─ Out-of-SSA (关键边分裂 + Phi 并行拷贝消解)
-                    ├─ isel.cpp (25 指令 + 常数除模/乘展开 + 寻址折叠 + Select 无分支降级)
-                    ├─ MIR Li 外提 / 叶子快路径去压栈 (Shrink-Wrapping)
-                    ├─ regalloc.cpp (循环深度加权 LinearScan + 拷贝合并)
-                    └─ frame.cpp & emit.cpp (分支反转消 j + 冷块后置 + 分支松弛)
-                                 │
-                                 ▼
-                         RV32IM 汇编 → REIMU
+Rx → AST → Semantic → IR::lower → Opt::optimize
+  模块迭代
+    mem2reg
+    逐函数迭代至不再变化
+      SCCP → InstCombine [00 已有] → SimplifyCFG [04] → GVN [02] → LICM → DCE
+    删除死函数 → Inline → 未内联时尝试 SROA → 两者均未改写时 [08]
+    Inline、SROA 或 [08] 有改写则回到 mem2reg
+  ├─ ir                    → writeLLVM → Clang → REIMU
+  └─ codegen / optimization
+       selectInstructions（含关键边分裂与 Phi 并行拷贝消解）
+       → [01 提前写入栈参数]
+       → LinearScan（[06 合并局部拷贝] → [05 试做 Li 外提] → 分配与重写）
+       → finalizeFrames [09]
+       → optimizeBlockLayout → [07 复制回边测试] → [03 反转分支]
+       → relaxBranches → writeAsm → REIMU
 ```
 
-### 3.2 模块与目录划分
+**实验编号表示开发顺序。** 合并后，06 必须在 05 的试分配前更新活跃性，07 生成的条件分支也要经过 03 统一处理。所有改变块顺序和跳转距离的改写都应在分支松弛前完成。
 
-建议按如下正交边界划分文件，保持 `rx::IR` 极简、优化逻辑全部收敛在 `rx::opt`、后端继续只消费 `rx::IR::Module`：
+### 3.2 模块边界
 
-| 层级 | 建议路径 | 计划职责 |
+| 位置 | 现有职责 | O7–O9 改动 |
 | --- | --- | --- |
-| **IR 扩展** | `include/ir/ir.hpp`, `src/ir/printer.cpp` | 在 `IR::Opcode` 增加 `Phi` 与 `Select`（O8 引入）；补全 `writeLLVM` 打印 `phi <ty> [ %v, %b ], ...` 与 `select i1` |
-| **优化公开入口** | `include/opt/opt.hpp` | `OptLevel` / `OptOptions`（各 Pass 开关、内联阈值、是否开启自检）与 `optimize(IR::Module&, OptOptions)` |
-| **分析基础设施** | `include/opt/analysis.hpp`, `src/opt/cfg.cpp` | `CFG`（前驱/后继/RPO）、`DomTree`（Cooper-Harvey-Kennedy 支配树与 DF）、`LoopInfo`（自然循环与深度）、基础 `AliasInfo` |
-| **IR 校验器** | `include/opt/verify.hpp`, `src/opt/verify.cpp` | `verify(const IR::Module&)`：独立检查 SSA 单定义、支配性、`Phi` 合法性、CFG 闭合与类型匹配 |
-| **中端优化 Pass** | `include/opt/passes.hpp`, `src/opt/*.cpp` | `mem2reg`、`simplify_cfg`、`sccp`、`dce`、`instcombine`、`inline`、`sroa`、`gvn`、`licm`、`loop_rotate`、`if_convert`、`local_mem`、`loop_unroll` |
-| **后端协同** | `include/codegen/mir.hpp`, `src/codegen/{mir,isel,regalloc,emit}.cpp` | 新增 `Mulh`/`Mulhu`；Out-of-SSA 降级；除模/乘常量展开；访存折叠；`Li` 外提；拷贝合并；分支反转消 `j`；递归叶子快路径去压栈 |
+| [IR](../include/ir/ir.hpp) 与 [打印器](../src/ir/printer.cpp) | 表达 SSA 和 `Phi`，打印 LLVM IR | 04 用已有算术与位运算表达条件选择，保持 IR 接口不变 |
+| [优化入口](../include/opt/opt.hpp)、[Pass 声明](../include/opt/opt_passes.hpp) 与 [CFG 分析](../include/opt/analysis.hpp) | 管理 Pass 开关、支配关系与循环信息 | 02 在 GVN 内维护块内访存表，04 在 SimplifyCFG 中处理小菱形，08 在模块迭代末尾检查跨函数用法 |
+| [指令选择](../src/codegen/isel.cpp) 与 [寄存器分配](../src/codegen/regalloc.cpp) | 生成 MIR、计算活跃区间并分配寄存器 | 01 调整栈参数写入位置，05、06 控制循环中的寄存器压力 |
+| [栈帧](../src/codegen/frame.cpp) 与 [布局和发射](../src/codegen/emit.cpp) | 确定栈帧、安排基本块、修正远分支 | 09 延迟递归路径建帧，07、03 利用布局后的顺序执行路径 |
 
 ### 3.3 `Opcode::Phi` 最小 IR 契约
 
@@ -159,33 +149,26 @@ enum class Opcode {
 - **字段语义**：
   - `inst.result`：`optional<Operand>`，存放新 SSA 寄存器 `%vN` 及其 `TypeId`。
   - `inst.operands[k]` 与 `inst.targets[k]`（一一对应）：表示当控制流从前驱基本块 `targets[k]` 跳转进入当前块时，该 `Phi` 取值 `operands[k]`。
-- **硬性合法性不变式**（由 `rx::opt::verify` 强制断言）：
+- **硬性合法性不变式**（通过 `writeLLVM` 输出后交给 LLVM 校验，并用运行结果检查语义）
   1. `Phi` 只能连续出现在基本块指令列表最前端，绝不允许混杂在普通指令之后，且 **严禁出现在入口块 `b0`**（`b0` 入度恒为 0）。
   2. 对同一块内每条 `Phi`，其 `targets` 列表必须与当前块的真实 CFG 前驱集合一一对应（无遗漏、无多余、无重复来边；`CondBr c, B, B` 同目标分支须先规约为 `Br B`）。
   3. **未初始化局部槽默认值**：Rx 语义层保证读取前已初始化，但某些静态未走到路径在 `mem2reg` 重命名阶段可能遇到栈空情形，统一填入对应类型的零常量 `IR::constant(type, 0)`（不使用 `undef`/`poison`，以保持确定性并与 Clang 22 行为一致）。
   4. **支配性不变式**：所有指令的普通 `Register` 操作数必须由其定义点严格支配使用点；`Phi` 的第 `k` 个来边值若为 `Register`，其定义点必须支配前驱块 `targets[k]` 的末尾（允许定义于 `targets[k]` 自身内）。
 
-### 3.4 CLI 接入与评测脚本对齐
+### 3.4 CLI 与评测入口
 
-通过核对 [scripts/test.py](../scripts/test.py)（L51–52, L314–328）与 [config.mk](../config.mk)（L17）：
-- `test.py` 在执行 `STAGE=optimization` 时调用的是 `config.mk` 中的 **`CODEGEN`** 命令（目前为 `./.antlr/rx-compiler --stage codegen {source} -o {output}`）。
-- 当前 [src/main.cpp](../src/main.cpp)（L37–38, L77–80）中 `--stage codegen` 和 `--stage optimization` 均直接走 `compileAndWriteAsm`。
-
-建议采用平滑可控的接入方式：
-1. **阶段默认行为分离（开发期）**：保持 `--stage codegen` 可通过 `--no-opt`（或暂不启用优化）作为未优化基线对照；`--stage optimization` 走 `rx::opt::optimize` 后接优化后端；同时为 `--stage ir` 支持 `--opt` 参数以直接向 Clang 22 输出优化后 `.ll` 做黄金验证。
-2. **评测对齐（O1–O4 稳定后）**：当 `rx::opt::optimize` 通过全套 `official:codegen`（60 题）+ `official:optimization`（13 题）+ Clang 双预言机验证后，把 `--stage codegen`（或 `config.mk` 的 `CODEGEN` 命令）切换为默认开启优化流水线，并保留 `--no-opt` 与 `--regalloc=spill-all` 标志以便二分定位 Bug。
+- [main.cpp](../src/main.cpp) 默认启用优化。`--stage ir` 输出优化后的 LLVM IR，`--stage codegen` 与 `--stage optimization` 都调用 `compileAndWriteAsm`。比较不同版本时分别保存构建产物和周期报告。
+- [scripts/test.py](../scripts/test.py) 通过 [config.mk](../config.mk) 的 `CODEGEN` 命令运行 `STAGE=optimization`，实际使用 `--stage codegen`。`official:codegen` 的用例会同时注册 IR 和汇编两条测试路径，`official:optimization` 默认只走汇编路径。
 
 ---
 
 ## 4. 关键正确性不变式与高频踩坑雷达
 
-以下 8 条边界均已对照当前代码库实测核实，实施每个里程碑时须严格遵守：
+以下约束适用于现有 Pass 和后续版本。
 
-1. **`b0` 永不可被跳转进入（最致命后端约束）**：
-   [frame.cpp](../src/codegen/frame.cpp)（L129）仅在 `blocks[0]` 顶部插入函数序言，[emit.cpp](../src/codegen/emit.cpp)（L182）对 `i == 0` 不输出块标签，[isel.cpp](../src/codegen/isel.cpp)（L463）在 `b0` 顶部接收入口参数。因此：
-   - 任何优化（`SimplifyCFG`、`Inline`、`LICM`、`Loop Rotation`）**严禁构造指向 `b0` 的跳转/分支/回边**；
-   - `LICM` / `Loop Rotation` 创建的预备头不得指向 `b0` 且 `b0` 不可含 `Phi`；
-   - `Inline` 必须把被调方 `b0` 映射为调用方普通块，并将其 `allocas` 全部提升并入调用方 `Function::allocas`。
+1. **入口块 `b0` 不允许有前驱或 `Phi`**。
+   - [isel.cpp](../src/codegen/isel.cpp) 在入口接收参数，[emit.cpp](../src/codegen/emit.cpp) 省略首块标签。任何基本块改写都必须保留唯一的函数入口，内联时要把被调方入口映射为普通块，并把局部栈槽并入调用方。
+   - O9 延迟建帧时，只有进入递归路径的控制流可以经过新序言。回边不得重复建帧，提前返回路径不得执行已建帧路径的恢复序列。
 2. **Out-of-SSA 关键边（Critical Edge）、Lost-Copy 与 Swap-Cycle**：
    - 若边 $P \to S$ 中 $P$ 有多个后继且 $S$ 有多个前驱，直接把 `Phi` 拷贝插入 $P$ 末尾会在另一条分支上误写；同时 `isel.cpp` 的 `ICmp + CondBr` 融合也会被 `P` 末尾插入的拷贝打断。**标准解法：在 Out-of-SSA 前统一分裂所有含 `Phi` 后继的关键边**（在边中间插入只含 `Br S` 的跳板块），之后所有拷贝都安全落入唯一前驱的末尾。
    - **Lost-Copy / Swap-Cycle**：同一块中多条 `Phi` 在同一条前驱边上的赋值语义是**并行同时读取**，不能按顺序覆盖！如 `loop-state-merges` 的 `a..h` 八路轮换与 `b <-> f` 互换，必须基于**拷贝图拓扑排序 + 引入新虚拟寄存器打破环**来消解并行拷贝。
@@ -203,39 +186,34 @@ enum class Opcode {
    任何 `InstCombine` / `SCCP` 化简都不得删去移位右操作数的 `& 31`，除非能静态证明该右操作数恒位于 `[0, 31]`。
 8. **跨平台（macOS Clang vs OJ Linux GCC）与确定性**：
    严禁依赖指针地址排序、未初始化内存或 `std::unordered_map` 遍历顺序决定优化顺序或生成 `%vN` 编号；所有工作表与图遍历均使用确定的 `BlockId` / `uint32_t` 索引容器，并在 `-std=c++20 -Wall -Wextra -Wpedantic -Wimplicit-fallthrough` 下保持 0 警告。
-9. **If-Conversion 投机求值安全边界**：
-   `If-Conversion` 将 `if cond { a } else { b }` 转为无分支 `Select` 时两侧表达式都会被执行，因此**仅允许对无副作用、无访存（`Load`/`Store`）、无调用（`Call`）且无除模（`SDiv`/`UDiv`/`SRem`/`URem`，防止投机除零）的纯算术菱形执行无分支化**，并须受 REIMU 代价阈值约束（例如双臂总代价 ≤ 10 周期）。
+9. **投机计算需要逐条证明安全**。O8 将菱形两臂的指令移到条件分支前，原本跳过的表达式也会被执行。只接受 §5.3 的纯运算白名单。短路表达式中的访存、调用或除零风险都必须留在原控制流内。
+10. **指令位置必须与定义表同步**。`splitIndexedGepOffset` 拆分 `GEP` 会改变同块后续指令的下标。遍历后继前须扩容并重建改写块的 `def_site`，否则可能把仍然类型合法的地址换成另一个数组元素。§5.2 给出能区分两者的运行用例。
 
 ---
 
-## 5. 分阶段实施里程碑路线图（O1–O9）
+## 5. 分阶段实施路线图（O1–O10）
 
-按**依赖前置关系**与**真实 REIMU 周期收益梯度**，划分为 9 个渐进里程碑。每个里程碑都可以独立编译、运行全套正确性回归并测量 REIMU 周期变化：
+O1–O6 沿用历史记录。**O7 先把几何平均推过 1.00，O8 减少热循环中的分支和拷贝，O9 解决跨函数重复访存，O10 再评估 1.20 的可行性。** O7–O9 的数字来自独立副本上的累计实验，合入版本需要按 §6.1 复测。
 
 | 里程碑 | 核心内容 | 覆盖目标 / 定位 | 预期 / 实测主导收益 |
 | --- | --- | --- | --- |
-| **O1** | SSA 基础设施（`Opcode::Phi`、`IR::verify`、Out-of-SSA 并行拷贝消解、DomTree & `mem2reg`） | 基础设施（前置） | 消除未逃逸标量栈槽读写，`loop-state-merges` / `integer-mixing` / `live-state-calls` 首轮暴降 |
+| **O1** | SSA 基础设施（`Opcode::Phi`、LLVM 校验、Out-of-SSA 并行拷贝消解、DomTree & `mem2reg`） | 基础设施（前置） | 消除未逃逸标量栈槽读写，`loop-state-merges` / `integer-mixing` / `live-state-calls` 首轮暴降 |
 | **O2** | 基础标量优化闭环（`SimplifyCFG`、`SCCP`、`DCE`/`ADCE`、`InstCombine`） | **#3 死代码消除**、**#4 常量传播** | 清理不可达块/死变量/常量分支与冗余位掩码，缩短代码并减少条件跳转 |
 | **O3** | 过程间与结构优化（`Inline`、小 `memmove` 展开 & `SROA`、多轮 `mem2reg` 收敛） | **#2 函数内联** | 解锁 `rx.rt.equal.*` 逃逸变量、消灭 `State`/`Vec` 小 `memmove` 拷贝并将 `Vec.data` 升进寄存器 |
 | **O4** | 中端冗余消除与循环不变外提（`GVN` 支配树 `CSE`、`LoopInfo` 自然循环检测、纯指令 `LICM`） | 性能与 O5 前置（提供循环深度） | 消除 `scalar-optimization` 重复计算与矩阵/图/模板循环内 `i*n`、`k*n`、`from*8`、`bias*9+17` |
 | **O5** | 面向排名的后端核心提速（循环深度加权 LinearScan、`IncomingArg` 槽复用、块内 `t0`/`t1` 缓存、访存基址偏移折叠、廉价常数乘、`ICmp` 窥孔） | **#1 寄存器分配（升级）** | 扭转 `matrix-multiply` / `floyd-warshall` 栈溢出、砍半 `live-state-calls` 栈参读写，几何平均跃升至 **`0.9542`**（`15.797B`） |
 | **O6（已完成）** | 除法与模数优化（`±2^k` 移位/掩码 + 非 2 的幂 Granlund-Montgomery `mulh`/`mulhu` 魔数乘法，覆盖全符号与 `d == 0` 边界） | **#5 除法模数优化**（核心验收项） | 常量 `div`/`rem` 清零，`jacobi-stencil` 反超 Rust（总周期 `15.704B`，几何平均 **`0.9572`**，6/13 反超 Rust） |
-| **O7（规划中）** | 控制流布局、循环反转与后端基本功（分支反转消 `j` + 冷块后置、`Loop Rotation`、MIR 循环不变 `Li` 外提、LinearScan 拷贝合并 Hint） | 性能冲刺 Tier 1 | 消灭循环回边 `j`、32 位大常数重算与 `mv` 冗余，预计几何平均突破 **`~1.01–1.02`**（整体反超 `rustc`） |
-| **O8（规划中）** | 纯菱形无分支化（IR `Opcode::Select` + `If-Conversion` + 后端无分支掩码降级） | 性能冲刺 Tier 2 | 直打 REIMU 分支 10 周期 vs ALU 1 周期杠杆，同时击穿 `integer-mixing` / `scalar-optimization` / `loop-state-merges` / `large-control-flow`，预计几何平均冲至 **`~1.10+`**（10/13 反超 Rust） |
-| **O9（规划中）** | 访存转发、递归叶子快路径去压栈、热点循环展开与封版验收（块内 `Store->Load` 转发、Shrink-Wrapping / 冷递归体分离、小定长/简单热循环展开、专项测试与双工具链封版） | 性能冲刺 Tier 3–4 & 封版 | 直打 `recursive-heap-tree`（`-1.1B+`）、`live-state-calls`（`-84M`）与 `graph-bfs`（`j < 8`），预计几何平均冲至 **`~1.15–1.20+`**（11/13–13/13 反超 Rust），全量回归 + Clang/GCC 0 警告封版 |
+| **O7（00–03）** | 修复 GEP 定义位置，提前写入栈参数，块内访存转发，反转分支 | 起点已含块布局和 00，待补回归并接入 01–03 | 原型 **1.0019**，7/13 达到 Rust 基线 |
+| **O8（04–07）** | 小菱形无分支化，循环常量外提，局部拷贝合并，复制回边测试 | 逐项验证寄存器压力和控制流 | 累计原型 **1.0842**，9/13 达标 |
+| **O9（08–09）** | 直接传递只读指针字段，递归叶子延迟建帧 | 分别审查别名证明和调用约定 | 累计原型 **1.1587**，10/13 达标 |
+| **O10（待实验）** | 有限循环展开、合流边简化与全量验收 | 从 O9 合入版重新测量，逐项决定是否保留 | **1.20** 为探索目标，尚无实测结果 |
 
-> [!NOTE]
-> **O7–O9 规划依据（基于 O6 完成后 `0.9572` 的 REIMU `.profile` 实测画像）**：O6 收官后 13 题中已反超 `rustc` **6 题**（`prime-sieve`、`merge-sort`、`floyd-warshall`、`knapsack`、`matrix-multiply`、`jacobi-stencil`），剩余 7 道落后题泾渭分明地分成两大战场：
-> - **战场 A（纯分支/算术，`mem% = 0%`，`br% + jmp% = 47%–66%`）**：`integer-mixing`（`0.684×`）、`loop-state-merges`（`0.802×`）、`scalar-optimization`（`0.829×`）、`large-control-flow`（`0.896×`）→ 由 **O7**（分支布局/循环反转/`Li` 外提/拷贝合并）+ **O8**（`If-Conversion`）重点突破；
-> - **战场 B（递归/访存，`mem% ≈ 95%`）**：`recursive-heap-tree`（`0.877×`，同块先写后读 + 50% 叶子调用保存恢复 `ra, s0..s3`）、`live-state-calls`（`0.906×`，50% 叶子调用保存恢复 `ra, s0..s11` + 栈参重读）→ 由 **O9**（块内 `Store->Load` 转发 + 叶子快路径去压栈）重点突破；
-> - **混合热点**：`graph-bfs`（`0.944×`，`while j < 8` 循环分支与回边）→ 由 **O7** + **O9**（小定长循环展开）突破。
-
-### 各里程碑实施要点
+### 5.1 O1–O6 实施记录
 
 - **O1：SSA 基础设施（最小正确性骨架）**
   1. 在 [ir.hpp](../include/ir/ir.hpp) 添加 `Opcode::Phi`，在 [printer.cpp](../src/ir/printer.cpp) 支持打印标准 LLVM `phi`，并用手工构造带 `Phi` 的微型 IR 通过 Clang 22 编译与 REIMU 运行验证。
-  2. 实现 `rx::opt::verify`（`src/opt/verify.cpp`）：校验 SSA 单定义、支配性、`Phi` 与 CFG 一致性及 `b0` 无入边。
-  3. 在 [isel.cpp](../src/codegen/isel.cpp) 前实现 **Out-of-SSA 降级**：关键边分裂 + 基于拓扑排序/临时寄存器破环的并行拷贝消解（暂放 `src/opt/out_of_ssa.cpp` 或独立模块给 `Codegen` 调用，同时保持 `IR::Module` 只读接口或先通过辅助结构转换）。先用含旋转/交换环的自建小测验过，再接入跑通全部 `codegen` + `optimization`。
+  2. 校验 SSA 单定义、支配性、`Phi` 与 CFG 的一致性及 `b0` 无入边，使用 Clang 的 LLVM IR 校验路径。
+  3. 在 [isel.cpp](../src/codegen/isel.cpp) 中实现 Out-of-SSA，分裂关键边并通过拓扑排序和临时寄存器消解并行拷贝，重点验证轮换和交换环。
   4. 实现 `CFG` + `DomTree` + `Dominance Frontier`（`src/opt/cfg.cpp`）与标准 **`mem2reg`**（`src/opt/mem2reg.cpp`：识别非逃逸且只存标量 `I1`/`I8`/`I32`/`Ptr` 的 `Alloca` 并通过迭代支配边界插入 `Phi`、重命名消解 `Load`/`Store`）。用 `STAGE=ir`（Clang 22）和 `STAGE=codegen`/`optimization` 双预言机验收！
 
 - **O2：基础标量优化闭环（必选 #3 DCE + #4 常量传播）**
@@ -277,69 +255,152 @@ enum class Opcode {
      - 通过 10,604 个非 2 次幂除数代数校验与 11,040 次 REIMU 全边界 32 位实测（`d == 0` 保留、100% 比特精确，13 道优化题常量 `div`/`divu`/`rem`/`remu` 清零）；
      - 总周期降至 **`15.704B`**（`15,703,684,672`，较 O5 `-93.57M`），`jacobi-stencil` 降 `-72.28M`（`-3.40%`）新反超 Rust（6/13 反超），几何平均提升至 **`0.9572`**。
 
-- **O7：控制流布局、循环反转与后端基本功（规划中）**
-  1. **分支反转消 `j` + 冷退出块后置**（`src/codegen/emit.cpp` / MIR 布局）：遇到 `bCC L_next; j L_other` 且下一块即为 `L_next` 时反转为 `b!CC L_other` 删除 `j`，并将非循环冷出口块后置。
-  2. **循环反转 `Loop Rotation`**（`src/opt/loop_rotate.cpp`）：将 `while` 转为 `if + do-while`，在 preheader 复制条件 guard，使 latch 末尾直接条件回跳，消灭全套 13 题热点循环末尾的 `j header`。
-  3. **MIR 循环不变 `Li` 外提**：按 MIR 循环深度将循环内重复物化的 32 位大常数（如 `2146121005`、`-2073254261`、`1664525`、`1013904223`）外提到 preheader，同时评估寄存器压力避免诱发溢出。
-  4. **LinearScan 拷贝合并 Hint**（`src/codegen/regalloc.cpp`）：为 `Mv dst, src` 记录寄存器偏好 hint，分配时若首选寄存器空闲则优先复用，消除 `scalar-optimization` / `integer-mixing` / `loop-state-merges` 循环末尾的冗余 `mv`。
+### 5.2 O7 · 修复下标错编译，先让几何平均超过 1.00
 
-- **O8：纯菱形无分支化 `If-Conversion`（规划中）**
-  1. **IR 扩展与 `If-Conversion`**（`include/ir/ir.hpp`、`src/ir/printer.cpp`、`src/opt/if_convert.cpp`）：新增 `Opcode::Select` 并支持打印 LLVM `select i1`（继续直通 Clang Verifier）；将无副作用、无访存、无调用、无除模且满足代价阈值的纯算术菱形 `CondBr + Phi`（含短接 `||`/`&&` 布尔菱形）转换为 `Select`。
-  2. **后端无分支掩码降级**（`src/codegen/isel.cpp`）：一般形式降级为 `sub mask, zero, cond; xor tmp, a, b; and tmp, tmp, mask; xor dst, b, tmp`（4 周期替代 `beq + j + mv` 13 周期）；特化 `select(cond, x + c, x)` 仅需 3 周期（直接命中 `integer-mixing`）。
+O6 提交 `b2b48a3` 的几何平均为 0.9572。加入工作区的 `optimizeBlockLayout` 后，得分升至 **0.9632**。这是 O7 的比较起点。工作区已包含步骤 00 的修复，复跑 39 组官方输入的周期与修复前逐项相同。
 
-- **O9：访存转发、递归叶子快路径去压栈、热点循环展开与封版验收（规划中）**
-  1. **块内 `Store->Load` / `Load->Load` 转发**（`src/opt/local_mem.cpp`）：在同一基本块内、中间无其他潜在别名 `Store`/`Call` 时，将同指针 `Load` 直接替换为最近一次写入或读取的值，消除 `recursive-heap-tree` 约 314 万次冗余读（`-201M` 周期）。
-  2. **递归叶子早退快路径去压栈**（Shrink-Wrapping / 冷递归体分离）：将不含 `Call` 的入口早退路径与含 `Call` 的递归慢路径分离，使 `recursive-heap-tree`（`visit`）与 `live-state-calls`（`visit`）的 50% 叶子调用不再无条件保存恢复 `ra` 与 `s*` 寄存器。
-  3. **热点循环展开**（`src/opt/loop_unroll.cpp`）：在 `Loop Rotation` + `If-Conversion` 之后，对小定长循环完全展开（如 `graph-bfs` 内层 `while j < 8`）及单块纯计数热循环做 2×/4× 展开，进一步削减回边 `blt` 10 周期开销。
-  4. **专项测试与封版验收**：编写覆盖核心优化与边界条件的自定义测试集（放于 `tests/custom/opt/`），涵盖全边界常量除模、纯菱形无分支化边界、8 路旋转 `Phi`、含 `rx.rt.equal` 与大结构体嵌套数组切片、递归叶子快路径正确性；在 GCC（Linux OJ 环境 / `-Wall -Wextra -Wpedantic`）与本地 Clang 上 0 警告构建，对齐 [config.mk](../config.mk) 与 CI 工作流，完成全量回归并固化最终周期演进记录。
+#### 00 · 把跨块 GEP 错编译纳入回归
+
+[InstCombine](../src/opt/instcombine.cpp) 的 `splitIndexedGepOffset` 会把一条带偏移的地址计算拆成两条。前驱块替换指令数组后，要按 `fn.next_value` 扩容并重建该块所有结果的 `def_site`。旧下标可能让后继把 `i + 3` 当成 `i + 2`，LLVM 类型检查无法识别这种错误。
+
+该用例已在工作区通过 IR 和直接汇编共 6 次运行检查，下一步将其放入 `tests/custom/opt/` 并按 `codegen` 类型登记。令 `v = [10, 20, 30, 40, 50]`，依次计算 `a = v[i+1]`、`b = i+2`、`c = i+3`，在 `i < 2` 时先输出 `v[c]`，最后输出 `a`、`b`。输入 0、1、2 的预期输出依次为 `40 20 2`、`50 30 3`、`40 4`，各数单独占一行。旧实现对输入 0 首行输出 30。
+
+#### 01–03 · 分开测量，再合并验证
+
+| 步骤 | 改动与适用条件 | 相对 O7 起点单独启用的效果 | 单项几何平均 |
+| --- | --- | --- | ---: |
+| **01 提前写入栈参数** | 在 [codegen.cpp](../src/codegen/codegen.cpp) 中，指令选择后、寄存器分配前，将第 9 个及后续实参的 `StoreFrame` 移到源虚拟寄存器在同块的最后一次定义后。只移动本次调用独占的 `OutgoingArg` 槽写入，不跨调用、控制流边或同槽访问。保持实参求值顺序和 ABI | `live-state-calls` 的 33 个实参中有 25 个走栈，少 3,516,558 次访存，周期下降 25.28% | 0.9851 |
+| **02 块内访存转发** | 在 [GVN](../src/opt/gvn.cpp) 的 `visitBlock` 内以规范化后的 SSA 地址和访存类型为键，复用 `Load → Load` 与 `Store → Load`。遇到 `Call` 清空表，遇到 `Store` 先清空再登记新值，离开基本块即丢弃 | `merge-sort` 与 `recursive-heap-tree` 合计减少 395.11M 周期 | 0.9720 |
+| **03 反转分支** | 在 [块布局](../src/codegen/emit.cpp) 后把目标为下一块的条件分支取反，交换它与末尾 `J` 的目标。由 `emitFunction` 省略跳到下一块的 `J`，保留远分支松弛 | 13 题均改善，共减少 36.80M 周期 | 0.9709 |
+
+**O7 验收时**，补测嵌套调用与连续两次多参数调用、可能别名的交错读写、调用改写内存、两种分支方向及远跳。确认 01 保持 `IncomingArg` 槽复用，02 不跨写操作复用旧值，03 保持有符号与无符号比较语义。三项合并后以 **1.0019** 为复测参考，单项得分增量不能直接相加。
+
+### 5.3 O8 · 减少循环中的分支、常量装载与拷贝
+
+从 O7 合并结果逐项叠加。`integer-mixing` 在 O7 起点只有 39 次访存，优化重点是每轮执行的条件加法、大常量和控制转移。
+
+| 步骤 | 实现位置与限制 | 累计总周期 | 累计几何平均 |
+| --- | --- | ---: | ---: |
+| **04 小菱形无分支化** | [SimplifyCFG](../src/opt/simplify_cfg.cpp) 在普通 CFG 化简收敛后，匹配两臂各只有一个前驱、均无条件跳到同一汇合块的菱形。汇合块恰有两个前驱和 1–2 个 `Phi`，两臂合计最多 4 条简单运算 | 14,746,762,742 | 1.0395 |
+| **05 循环常量外提** | 在 [LinearScan](../src/codegen/regalloc.cpp) 中，仅对无调用且具有唯一无条件预头的自然循环尝试外提。候选 `Li` 须有 1–3 条，每个目标虚拟寄存器在全函数中只能有一次定义。对副本重算活跃区间并试分配，加权溢出代价上升就回退 | 14,726,264,072 | 1.0510 |
+| **06 合并局部拷贝** | 循环块内逆向扫描 `Mv dst, src`，两端都须为虚拟寄存器。仅在 `src` 于此死亡、同块能找到其定义、期间无 `dst` 读写时改写定义和中间使用。不跨调用或跳转，保留交换环所需的临时值，随后重算活跃性 | 14,643,219,465 | 1.0760 |
+| **07 复制回边测试** | 在 [块布局](../src/codegen/emit.cpp) 后检查末尾无条件回跳。目标块必须恰好只有条件分支与 `J`，且其一个后继紧邻当前块。用这两条指令替换回跳，保留首次进入判断和边上已有的拷贝，再交给 03 | 14,601,873,502 | 1.0842 |
+
+**步骤 04** 仅允许 `Add/Sub/And/Or/Xor/ICmp/ZExt/Trunc`，跳过访存、调用、移位、乘法和除模。对条件成立和不成立时分别取到的 `i32` 值 `x`、`y`，用 `mask = 0 - zext(cond)` 和 `y ^ ((x ^ y) & mask)` 表达选择。若为条件加法，化简成 `base + (delta & mask)`。`i1/i8` 只处理两值均可证为 0 或 1 且其中一侧为常量的布尔情形。
+
+**O8 验收时**，覆盖短路布尔、零次循环、多出口、`Phi` 常量赋值、轮换及交换环。用未执行分支含除零或越界访问的用例检查投机计算。对比动态访存和跳转，排查因外提导致的溢出。原型将 `integer-mixing` 从 O7 起点的 169.54M 降到 115.51M 周期，`scalar-optimization` 从 88.01M 降到 59.41M。
+
+### 5.4 O9 · 消除跨函数的重复访存
+
+#### 08 · 直接传递只读指针字段
+
+在 [opt.cpp](../src/opt/opt.cpp) 的内联和 SROA 都不再改写时尝试。以 `merge-sort` 为例，递归函数每轮都从容器头取 `data`。调用点可以先取一次指针，递归期间直接转发。改写须同时满足以下条件。
+
+1. 函数为内部、非变参函数，只有一个非自递归调用点。每次自递归都在原参数位置原样转发。
+2. 调用点实参来自局部结构体 `Alloca`。目标字段在调用前已确定初始化，结构体地址和字段地址均无其他逃逸。
+3. 被调方对该参数只读取同一固定偏移的指针字段，或按上述规则递归传递。改写所有使用后重新进入模块迭代，让 SROA 和 `mem2reg` 清除多余栈槽。指针所指的元素仍可读写，仍须遵守别名规则。
+
+原型使 `merge-sort` 从 2,996.52M 降至 1,915.25M 周期，少 16,922,448 次访存。累计 **13,520,606,724 周期，几何平均 1.1221**。补测字段被改写、地址逃逸、递归实参变化、多调用点，以及两个容器指向同一缓冲区的情况。
+
+#### 09 · 递归叶子延迟建帧
+
+在寄存器分配后的 [finalizeFrames](../src/codegen/frame.cpp) 中识别直接自递归函数。原型只处理无局部栈对象、无溢出槽、无栈参数且帧大小不超过 128 字节的函数。入口判断前不能有调用或依赖 `sp`、`ra` 的操作，且恰有一条分支能直接返回或移动返回值后返回。
+
+- 用空闲的 `t0..t6` 暂存入口计算结果。早退路径直接返回，递归路径先保存 `ra` 和用到的 `s` 寄存器，再把暂存值放回目标寄存器。保证入口计算只执行一次，每条已建帧路径恰好恢复一次。
+- 临时寄存器不足、序言可能覆盖暂存值或无法证明路径安全时，保留常规建帧。补测立即返回、深递归、多次递归调用及临时寄存器不足。含 33 个参数的 `live-state-calls` 应跳过这一步，其主要收益来自 01。
+
+原型使 `recursive-heap-tree` 少 15,729,440 次访存，也改善了 `merge-sort`。累计 **12,363,297,322 周期，几何平均 1.1587**。合入前分别审查 08 的别名与逃逸条件、09 的调用约定和所有返回路径。
+
+### 5.5 O10 · 验证剩余热点与封版
+
+**1.20 是探索目标。** 按 O9 原型的逐题数据，若其他题不变，把落后 Rust 的三题都恰好提升到 1.00，几何平均仅为 **1.1737**。若只靠这三题且降幅相同，每题还需在 O9 基础上减少约 **14.1%** 的周期才够 1.20。已领先的题仍有同等权重，按实测几何平均增益决定取舍。
+
+| 优先验证的程序 | O9 原型得分 | 待验证的通用变换 | 需要保留的行为与回退条件 |
+| --- | ---: | --- | --- |
+| `loop-state-merges` | 0.9436 | 有条件地展开可证明最多执行 3 次的内层循环，交给 SCCP 折叠 `turns` 比较 | 保留每轮提前退出、外层两条 `continue` 的不同 `Phi` 输入和轮换语义。检查新增溢出访存 |
+| `graph-bfs` | 0.9739 | 先试固定 8 次的邻接遍历展开。另测把重复写 `-1` 的循环改成按字节填充 | 保持访问、入队顺序和读写依赖。跳过含扩容调用的建图循环。缺少别名证明时保留 `distance[from]` 的读操作。填充需证明字节模式、长度和零次路径安全 |
+| `large-control-flow` | 0.9207 | 先消除合流边冗余 `mv` 和 `j`，再按指令代价评估含乘法和合法常量移位的两臂是否值得同时计算 | 96 个函数共有 1,152 个菱形。记录编译耗时、汇编大小、远分支和运行周期，避免代码膨胀抵消收益 |
+
+以上实验独立评估。只按 IR/MIR 结构和代价触发，禁止按题名、输入或函数名特判。先用合入后的 O9 建立新基线，再分别比较单项和组合效果。未通过正确性验证或无稳定收益的变换保留原实现，封版时记录最终实测结果。
 
 ---
 
 ## 6. 双预言机验证体系与周期演进追踪
 
-### 6.1 推荐日常验收命令流
+### 6.1 每步验收与计分
 
-每次完成一个小步，按从轻到重顺序验证：
+在仓库根目录运行 [scripts/bench_opt.py](../scripts/bench_opt.py)。它会调用 `make test STAGE=optimization` 并打印本次 JSON 报告路径。先保存起点，再在同一终端、同一 REIMU 配置下测量改动。
 
 ```sh
-# 1. 静态零警告检查（覆盖 src/opt 与 src/codegen）
+# 改动前，保存本次 Report 行指向的文件路径
+before=$(python3 scripts/bench_opt.py -q) && printf '%s\n' "$before"
+baseline=$(printf '%s\n' "$before" | awk '$1 == "Report" {print $NF}')
+
+# 改动后，检查中后端编译警告及官方 IR、汇编两条路径
 c++ -std=c++20 -Wall -Wextra -Wpedantic -Wimplicit-fallthrough -Iinclude -Iinclude/ir -Iinclude/opt -Iinclude/codegen -fsyntax-only src/opt/*.cpp src/codegen/*.cpp
-
-# 2. 黄金预言机验证：先确保优化后输出的 LLVM IR 能被 Clang 22 编过并在 REIMU 跑通
-./.antlr/rx-compiler --stage ir --opt <case.rx> -o /tmp/opt.ll
-
-# 3. Codegen 全量功能回归（60 个程序 / 115 组 I/O）与前端非退化回归
-make test STAGE=codegen FILTER=official:codegen
+make test FILTER=official:codegen
 make -f tests/custom/oj/Makefile test STAGE=codegen FILTER=official:codegen
 
-# 4. 测量优化周期并输出 JSON 报告（target/tests/run-*/optimization-cycles.json）
-make test STAGE=optimization
+# 重新运行优化集并按题比较
+python3 scripts/bench_opt.py -q --compare "$baseline"
 ```
 
-### 6.2 里程碑 REIMU 周期演进追踪表
+- **先跑本步新增的正反例。** `tests/custom/opt/` 建好后用 `make test FILTER=custom:opt` 覆盖其 IR 与汇编路径。中端改动还应将优化集另走 `--stage ir`，经 Clang 编译后在 REIMU 运行并逐字节比对预期输出。仅用 `STAGE=ir FILTER=official:optimization` 无法选出这批测试。
+- **固定 REIMU 配置**为 `--memory=256M --stack=1M`，关闭缓存和分支预测。复查已有报告时用 `python3 scripts/bench_opt.py --report "$candidate" --compare "$baseline"`，其中 `candidate` 为候选版 JSON 路径。脚本只检查 13 个题名是否齐全，另需按 [官方清单](../tests/official/optimization) 核对两份报告的 39 组输入无缺失、无重复，且总周期等于逐项之和。
+- **脚本按题计分。** 每题先对 3 组输入的周期求和得到 `C_i`，再计算 `s_i = Rust_min_i × 10^9 / C_i`，其中 `Rust_min_i` 取 §6.2 中保留三位小数的 B 值。总分为 13 个 `s_i` 的等权几何平均，单题分数不封顶。汇总行的精确 Rust 总周期仅用于总量对照。
+- **每步记录版本、编译配置、逐题周期和几何平均。** 对退化题检查 `.profile` 中的访存、分支和跳转次数，再对照生成的 IR 与汇编定位原因。保留原型数据，合入后另记正式成绩。
 
-下表实时记录每个里程碑在 `official:optimization`（13 题 / 39 组 I/O）上的实测周期数据（**统一单位：`B` = $10^9$ 周期，固定保留 3 位小数，精确到 `1M` 周期**，便于纵向小数点对齐对比）；`Rust min` 为本地使用 `rustc 1.98.1 (48a229cea 2026-09-01)` 配合仓库官方 [crates/rx](../crates/rx/Cargo.toml) 基准桩在 `opt-level = 1, 2, 3, s, z` 下逐题取通过且最低总周期的实测基线（与 OJ 计分规则一致）：
+### 6.2 历史版本与 Rust 基线
 
-| 用例 / 指标 | `Rust min` | M3 `SpillAll` | M4 `LinearScan` | O1 (`mem2reg`) | O2 (基础标量) | O3 (`Inline`/`SROA`) | O4 (`GVN`/`LICM`) | O5 (RA/访存/乘优化) | O6 (除模) | O7 (布局/反转/合并) | O8 (`If-Conversion`) | O9 (访存/快路径/展开) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `loop-state-merges` | 0.290 (`Oz`) | 59.426 | 15.246 | 8.668 | 6.823 | 0.365 | 0.365 | 0.361 | 0.361 | — | — | — |
-| `jacobi-stencil` | 2.059 (`O3`) | 74.404 | 14.130 | 10.508 | 10.459 | 3.846 | 3.266 | 2.127 | 2.054 | — | — | — |
-| `merge-sort` | 3.936 (`O3`) | 43.066 | 10.502 | 5.649 | 5.436 | 3.241 | 3.232 | 3.219 | 3.215 | — | — | — |
-| `scalar-optimization` | 0.073 (`O3`) | 38.571 | 8.210 | 6.105 | 5.806 | 0.141 | 0.103 | 0.088 | 0.088 | — | — | — |
-| `integer-mixing` | 0.116 (`O2`) | 32.381 | 7.251 | 1.090 | 1.057 | 0.170 | 0.170 | 0.170 | 0.170 | — | — | — |
-| `graph-bfs` | 1.355 (`O3`) | 31.413 | 6.978 | 2.928 | 2.769 | 2.303 | 2.245 | 1.436 | 1.436 | — | — | — |
-| `matrix-multiply` | 1.088 (`O2`) | 29.918 | 6.937 | 2.099 | 2.082 | 3.101 | 2.677 | 1.076 | 1.075 | — | — | — |
-| `floyd-warshall` | 1.070 (`Os`) | 28.388 | 6.360 | 2.622 | 2.613 | 2.210 | 1.290 | 1.003 | 1.002 | — | — | — |
-| `recursive-heap-tree` | 3.286 (`O2`) | 24.382 | 6.236 | 3.846 | 3.836 | 3.809 | 3.796 | 3.761 | 3.745 | — | — | — |
-| `knapsack` | 1.081 (`O3`) | 24.715 | 5.815 | 2.007 | 1.999 | 1.061 | 1.054 | 1.054 | 1.054 | — | — | — |
-| `prime-sieve` | 0.735 (`Os`) | 16.546 | 5.285 | 3.357 | 3.159 | 0.540 | 0.540 | 0.540 | 0.540 | — | — | — |
-| `large-control-flow` | 0.044 (`Os`) | 8.394 | 1.646 | 0.869 | 0.863 | 0.049 | 0.049 | 0.049 | 0.049 | — | — | — |
-| `live-state-calls` | 0.828 (`Os`) | 5.413 | 1.508 | 1.399 | 1.398 | 1.398 | 1.301 | 0.913 | 0.913 | — | — | — |
-| **39 组 I/O 合计 (B)** | **15.958** | **417.016** | **96.104** | **51.146** | **48.300** | **22.232** | **20.089** | **15.797** | **15.704** | **待实测** | **待实测** | **待实测** |
-| **相对 M4 提速** | 6.02× | 0.23× | **1.00×** | **1.88×** | **1.99×** | **4.32×** | **4.78×** | **6.08×** | **6.12×** | — | — | — |
-| **对标 Rust 几何平均得分** | **1.0000** | **0.0243** | **0.1031** | **0.2115** | **0.2199** | **0.7091** | **0.7825** | **0.9542** | **0.9572** | — | — | — |
+下表保留 M3–O6 的历史数据，单位为十亿周期（B），保留三位小数。`Rust min` 为本地使用 `rustc 1.98.1 (48a229cea 2026-09-01)` 和 [crates/rx](../crates/rx/Cargo.toml) 基准桩，在 `opt-level = 1, 2, 3, s, z` 下逐题取通过且总周期最低的结果。
+
+| 用例 / 指标 | `Rust min` | M3 `SpillAll` | M4 `LinearScan` | O1 (`mem2reg`) | O2 (基础标量) | O3 (`Inline`/`SROA`) | O4 (`GVN`/`LICM`) | O5 (RA/访存/乘优化) | O6 (除模) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `loop-state-merges` | 0.290 (`Oz`) | 59.426 | 15.246 | 8.668 | 6.823 | 0.365 | 0.365 | 0.361 | 0.361 |
+| `jacobi-stencil` | 2.059 (`O3`) | 74.404 | 14.130 | 10.508 | 10.459 | 3.846 | 3.266 | 2.127 | 2.054 |
+| `merge-sort` | 3.936 (`O3`) | 43.066 | 10.502 | 5.649 | 5.436 | 3.241 | 3.232 | 3.219 | 3.215 |
+| `scalar-optimization` | 0.073 (`O3`) | 38.571 | 8.210 | 6.105 | 5.806 | 0.141 | 0.103 | 0.088 | 0.088 |
+| `integer-mixing` | 0.116 (`O2`) | 32.381 | 7.251 | 1.090 | 1.057 | 0.170 | 0.170 | 0.170 | 0.170 |
+| `graph-bfs` | 1.355 (`O3`) | 31.413 | 6.978 | 2.928 | 2.769 | 2.303 | 2.245 | 1.436 | 1.436 |
+| `matrix-multiply` | 1.088 (`O2`) | 29.918 | 6.937 | 2.099 | 2.082 | 3.101 | 2.677 | 1.076 | 1.075 |
+| `floyd-warshall` | 1.070 (`Os`) | 28.388 | 6.360 | 2.622 | 2.613 | 2.210 | 1.290 | 1.003 | 1.002 |
+| `recursive-heap-tree` | 3.286 (`O2`) | 24.382 | 6.236 | 3.846 | 3.836 | 3.809 | 3.796 | 3.761 | 3.745 |
+| `knapsack` | 1.081 (`O3`) | 24.715 | 5.815 | 2.007 | 1.999 | 1.061 | 1.054 | 1.054 | 1.054 |
+| `prime-sieve` | 0.735 (`Os`) | 16.546 | 5.285 | 3.357 | 3.159 | 0.540 | 0.540 | 0.540 | 0.540 |
+| `large-control-flow` | 0.044 (`Os`) | 8.394 | 1.646 | 0.869 | 0.863 | 0.049 | 0.049 | 0.049 | 0.049 |
+| `live-state-calls` | 0.828 (`Os`) | 5.413 | 1.508 | 1.399 | 1.398 | 1.398 | 1.301 | 0.913 | 0.913 |
+| **39 组 I/O 合计 (B)** | **15.958** | **417.016** | **96.104** | **51.146** | **48.300** | **22.232** | **20.089** | **15.797** | **15.704** |
+| **相对 M4 提速** | 6.02× | 0.23× | **1.00×** | **1.88×** | **1.99×** | **4.32×** | **4.78×** | **6.08×** | **6.12×** |
+| **对标 Rust 几何平均得分** | **1.0000** | **0.0243** | **0.1031** | **0.2115** | **0.2199** | **0.7091** | **0.7825** | **0.9542** | **0.9572** |
 
 > 精确总周期留档（39 组 I/O 合计）：`Rust min` `15,957,650,487` ｜ M3 `417,015,830,630` ｜ M4 `96,104,224,531` ｜ O1 `51,145,921,125` ｜ O2 `48,299,840,169` ｜ O3 `22,232,408,751` ｜ O4 `20,089,238,545` ｜ O5 `15,797,253,144` ｜ O6 `15,703,684,672`。
+
+### 6.3 O7 起点与 O7–O9 累计原型
+
+起点为 §5.2 的工作区版本。三列原型依次累计到 03、07、09。逐题周期以百万（M）为单位，变化列用 O9 相对起点的精确周期计算，负值表示减少。最后一列用 Rust 基线周期除以 O9 原型周期。
+
+| 用例 | O7 起点 | O7 原型 | O8 原型 | O9 原型 | 周期变化 | O9 得分 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `loop-state-merges` | 356.69 | 352.14 | 307.34 | 307.34 | -13.84% | 0.9436 |
+| `jacobi-stencil` | 2,043.75 | 2,039.42 | 1,893.99 | 1,893.99 | -7.33% | 1.0871 |
+| `merge-sort` | 3,211.94 | 3,015.60 | 2,996.52 | 1,764.63 | -45.06% | 2.2305 |
+| `scalar-optimization` | 88.01 | 85.81 | 59.41 | 59.41 | -32.50% | 1.2288 |
+| `integer-mixing` | 169.54 | 166.66 | 115.51 | 115.51 | -31.87% | 1.0043 |
+| `graph-bfs` | 1,409.78 | 1,403.35 | 1,391.32 | 1,391.32 | -1.31% | 0.9739 |
+| `matrix-multiply` | 1,058.31 | 1,058.14 | 1,039.27 | 1,039.27 | -1.80% | 1.0469 |
+| `floyd-warshall` | 1,000.11 | 995.77 | 986.65 | 986.65 | -1.35% | 1.0845 |
+| `recursive-heap-tree` | 3,745.23 | 3,540.68 | 3,534.32 | 2,527.63 | -32.51% | 1.3000 |
+| `knapsack` | 1,054.09 | 1,052.22 | 1,041.58 | 1,041.58 | -1.19% | 1.0378 |
+| `prime-sieve` | 538.64 | 535.76 | 521.35 | 521.35 | -3.21% | 1.4098 |
+| `large-control-flow` | 49.13 | 47.79 | 47.79 | 47.79 | -2.73% | 0.9207 |
+| `live-state-calls` | 892.51 | 666.83 | 666.83 | 666.83 | -25.29% | 1.2417 |
+| **39 组总周期（精确值）** | 15,617,721,625 | 14,960,175,737 | 14,601,873,502 | 12,363,297,322 | -20.84% | — |
+| **几何平均** | **0.9632** | **1.0019** | **1.0842** | **1.1587** | — | — |
+| **达到 Rust 基线** | 6/13 | 7/13 | 9/13 | 10/13 | — | — |
+
+**O9 完整原型**在独立副本中使用 macOS、Clang/LLVM 23 和本地 REIMU 验证。重建后 39 组周期逐项一致，全部低于起点。优化集两条路径各通过 39 组输入。官方 Codegen 的 60 个程序在两条路径上共通过 230 次运行检查，另有 197 组输入与起点输出一致。差分只能发现版本间的行为变化，GEP 等语义错误仍需独立期望值。本地实验未覆盖隐藏用例和 Linux GCC。
+
+**正式版成绩待复测。** O7–O9 各步合入后按 §6.1 重新生成报告，记录提交号、39 组总周期、几何平均和达标题数。O10 以正式版 O9 为比较起点。
 
 ---
 
@@ -353,7 +414,9 @@ make test STAGE=optimization
 4. **SCCP 相比“简单常量折叠 + 不可达块删除”强在哪里？**（解释格值 `Top -> Const -> Overdefined` 如何穿过循环 `Phi` 证明不变量与死边）
 5. **在 REIMU 上做有符号除法/取余强度削弱时，为什么 `n / 2^k` 不能直接 `srai`？Granlund-Montgomery 魔数乘法中为什么无符号有时需要 65 位进位处理？**
 6. **为什么在 `floyd-warshall` 内层循环中可以外提 `d.data` 指针，却不能盲目复用跨越 `d[i*n+j] = ...` 写操作的 `d[i*n+k]`？**
-7. **IRC 图着色分配器与带有 `a0..a7` 固定干涉窗的线性扫描相比，在循环与 `Phi` 密集场景下优势何在？**
+7. **为什么 01 必须限制在两次调用之间，05 要试分配，06 需要证明源值在拷贝处死亡？** 如何用动态访存次数排查寄存器压力回归？
+8. **08 如何证明容器头的指针字段不变？** 为什么这项证明仍允许对底层数组元素写入，却不能直接推断两个数组互不别名？
+9. **09 如何保证叶子返回不更改调用者的被保存寄存器？** 解释递归路径的建帧、寄存器恢复与回退条件。
 
 ### 7.2 阶段总验收清单
 
@@ -365,7 +428,8 @@ make test STAGE=optimization
 - [x] `GVN`（支配树前序 `CSE`）与自然循环检测（`LoopInfo`）+ 纯指令 `LICM` 落地（O4）。
 - [x] 必选 #1 寄存器分配升级（循环深度加权、`IncomingArg` 栈槽复用、块内 `t0`/`t1` 缓存）与后端访存偏移折叠、廉价常数乘、`ICmp` 窥孔落地（O5）。
 - [x] 除法模数优化（`±2^k` + `mulh`/`mulhu` 魔数乘法，覆盖全符号、`d == 0` 与 11,040 次全边界实测）落地（O6）。
-- [ ] 控制流布局（分支反转消 `j` + 冷块后置）、`Loop Rotation`、MIR 循环不变 `Li` 外提与 LinearScan 拷贝合并 Hint 落地（O7）。
-- [ ] 纯菱形无分支化（IR `Opcode::Select` + `If-Conversion` + 后端无分支掩码降级）落地（O8）。
-- [ ] 块内 `Store->Load` 转发、递归叶子快路径去压栈（Shrink-Wrapping / 冷递归体分离）与热点循环展开落地（O9）。
-- [ ] 全部回归全绿：`scripts/test_ast.py`（700/700）、`STAGE=semantic`（239/239）、`STAGE=ir`（60/60）、`STAGE=codegen`（60/60，含 `oj/Makefile`）、`STAGE=optimization`（13/13）及自建优化专项测试，且 Clang/GCC 双工具链零警告（O9）。
+- [ ] **O7** 固化 00 的 3 组 GEP 回归，分别验证 01 栈参数调度、02 块内转发、03 分支反转，合并后复测几何平均是否超过 1.00。
+- [ ] **O8** 逐项验证 04–07，覆盖短路求值、溢出回退、并行拷贝环和零次循环，记录 4 份累计结果。
+- [ ] **O9** 分别通过 08 的别名和逃逸反例、09 的 ABI 与递归返回测试。干净重建后复测并与 §6.3 的原型对照。
+- [ ] **O10** 逐项报告有限展开和合流边简化的收益与代价，记录采用或放弃的理由、最终得分与仍有退化的用例。
+- [ ] **封版** 通过 `scripts/test_ast.py`（700/700）、语义（239/239）、IR 和 Codegen（各 60/60，含 OJ Makefile 验证）、Optimization（13 题 / 39 组输入）及自建专项回归。分别检查 Clang 与 GCC 构建零警告。

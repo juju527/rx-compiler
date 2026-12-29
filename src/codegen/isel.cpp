@@ -1116,5 +1116,52 @@ MModule selectInstructions(const IR::Module& module, const CodegenOptions& optio
 
     return mmodule;
 }
+namespace {
+bool isOutgoingArgStore(const MFunction& fn, const MInstruction& inst) {
+    return inst.opcode == MOpcode::StoreFrame
+        && inst.operands.size() == 2 && inst.mem_bytes == 4 
+        && inst.operands[0].kind == MOperand::Kind::VReg
+        && inst.operands[1].kind == MOperand::Kind::FrameIndex
+        && fn.frames.at(inst.operands[1].frame_index).kind == FrameObject::Kind::OutgoingArg;
+}
+bool blocksOutgoingStoreMove(const MInstruction& prev, uint32_t target_fi, int32_t target_off) {
+    if(prev.opcode == MOpcode::Call) return true;
+    for(auto& op : prev.operands) {
+        if(op.kind == MOperand::Kind::FrameIndex && op.frame_index == target_fi)
+            if(prev.opcode == MOpcode::AddrOfFrame || prev.mem_bytes != 4 || op.imm == target_off) 
+                return true;
+    }
+    return false;
+}
+bool definesVReg(const MInstruction& inst, uint32_t vreg) {
+    auto roles = operandRoles(inst.opcode);
+    return roles.def != nullopt && inst.operands.at(*roles.def).kind == MOperand::Kind::VReg && inst.operands.at(*roles.def).vreg == vreg;
+}
+}
+
+void placeOutgoingArgStoresEarly(MFunction& fn) {
+    for(auto& block : fn.blocks) {
+        auto& insts = block.instructions;
+        for(size_t i = 0; i < insts.size(); i++) {
+            auto& inst = insts[i];
+            if(!isOutgoingArgStore(fn, inst)) continue;
+            uint32_t src_vreg = inst.operands[0].vreg;
+            uint32_t target_fi = inst.operands[1].frame_index;
+            int32_t target_off = inst.operands[1].imm;
+            optional<size_t> insert_pos = nullopt;
+            for(size_t j = i; j; j--) {
+                const auto& prev = insts[j - 1];
+                if(blocksOutgoingStoreMove(prev, target_fi, target_off)) break;
+                if(definesVReg(prev, src_vreg)) {insert_pos = j; break;}
+            }
+            if(insert_pos != nullopt && *insert_pos < i) {
+                auto moved = std::move(insts[i]);
+                for (size_t k = i; k > *insert_pos; k--) insts[k] = std::move(insts[k - 1]);
+                insts[*insert_pos] = std::move(moved);
+            }
+        }
+    }
+    return ;
+}
 
 }

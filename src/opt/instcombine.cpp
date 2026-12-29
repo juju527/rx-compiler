@@ -308,7 +308,15 @@ struct  InstCombinePass {
                 }
                 newinst.push_back(inst);
             }
-            if(tag) block.instructions = std::move(newinst), flag = true;
+            if(tag) {
+                block.instructions = std::move(newinst);
+                def_site.resize(fn.next_value);
+                for(size_t i = 0; i < block.instructions.size(); i++) {
+                    const auto& result = block.instructions[i].result;
+                    if(result) def_site[result->number] = {b, i};
+                }
+                flag = true;
+            }
         }
         return flag;
     }

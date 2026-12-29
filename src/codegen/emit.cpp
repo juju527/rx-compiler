@@ -2,6 +2,7 @@
 #include "passes.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <stdexcept>
 #include <map>
@@ -9,6 +10,7 @@
 using std::logic_error;
 using std::to_string;
 using std::map;
+using std::max;
 
 namespace rx::Codegen {
 
@@ -231,6 +233,180 @@ int64_t estimateInstBytes(MOpcode op) {
 }
 
 
+}
+
+void optimizeBlockLayout(MFunction& fn) {
+    const size_t n = fn.blocks.size();
+    if (n <= 1) return ;
+
+    map<string, size_t> label_to_idx;
+    for (size_t i = 0; i < n; i++) label_to_idx[fn.blocks[i].label] = i;
+
+    vector<vector<size_t>> succs(n), preds(n);
+    auto addEdge = [&](size_t from, const MOperand& target_op) {
+        if (target_op.kind != MOperand::Kind::BlockLabel) throw logic_error("optimizeBlockLayout: target operand is not a BlockLabel");
+        auto it = label_to_idx.find(target_op.symbol);
+        if (it == label_to_idx.end()) throw logic_error("optimizeBlockLayout: unknown label");
+        size_t to = it->second;
+        if (std::find(succs[from].begin(), succs[from].end(), to) != succs[from].end()) return;
+        succs[from].push_back(to);
+        preds[to].push_back(from);
+    };
+    for (size_t i = 0; i < n; i++) {
+        for (const auto& inst : fn.blocks[i].instructions) {
+            if (inst.opcode == MOpcode::J) addEdge(i, inst.operands.at(0));
+            else if (isConditionalBranch(inst.opcode)) addEdge(i, inst.operands.at(2));
+        }
+    }
+
+    vector<uint8_t> vis(n, 0);
+    vector<size_t> rpo;
+    rpo.reserve(n);
+    std::function<void(size_t)> dfs = [&](size_t u) {
+        vis[u] = 1;
+        for (size_t s : succs[u]) if (!vis[s]) dfs(s);
+        rpo.push_back(u);
+    };
+    dfs(0);
+    std::reverse(rpo.begin(), rpo.end());
+    vector<int> rpo_index(n, -1);
+    for (size_t i = 0; i < rpo.size(); i++) rpo_index[rpo[i]] = static_cast<int>(i);
+
+    constexpr size_t kInvalid = ~size_t(0);
+    vector<size_t> idom(n, kInvalid);
+    idom[0] = 0;
+    auto lca = [&](size_t b1, size_t b2) {
+        while (b1 != b2) {
+            while (rpo_index[b1] > rpo_index[b2]) b1 = idom[b1];
+            while (rpo_index[b2] > rpo_index[b1]) b2 = idom[b2];
+        }
+        return b1;
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 1; i < rpo.size(); i++) {
+            size_t b = rpo[i];
+            size_t new_idom = kInvalid;
+            for (size_t p : preds[b]) {
+                if (idom[p] == kInvalid) continue;
+                new_idom = (new_idom == kInvalid) ? p : lca(new_idom, p);
+            }
+            if (idom[b] != new_idom) idom[b] = new_idom, changed = true;
+        }
+    }
+    auto dominates = [&](size_t h, size_t u) {
+        if (rpo_index[h] == -1 || rpo_index[u] == -1) return false;
+        while (rpo_index[u] > rpo_index[h]) u = idom[u];
+        return u == h;
+    };
+
+    map<size_t, vector<size_t>> header_latches;
+    for (size_t u : rpo)
+        for (size_t h : succs[u])
+            if (dominates(h, u)) header_latches[h].push_back(u);
+    vector<size_t> block_depth(n, 0);
+    size_t max_depth = 0;
+    for (const auto& [header, latches] : header_latches) {
+        vector<uint8_t> in(n, 0);
+        vector<size_t> worklist;
+        in[header] = 1;
+        for (size_t u : latches) if (!in[u]) in[u] = 1, worklist.push_back(u);
+        while (!worklist.empty()) {
+            size_t cur = worklist.back();
+            worklist.pop_back();
+            for (size_t p : preds[cur]) {
+                if (rpo_index[p] == -1 || in[p]) continue;
+                in[p] = 1;
+                worklist.push_back(p);
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (in[i]) {
+                block_depth[i]++;
+                max_depth = max(max_depth, block_depth[i]);
+            }
+        }
+    }
+
+    vector<size_t> forward_in_deg(n, 0);
+    for (size_t b : rpo)
+        for (size_t p : preds[b])
+            if (rpo_index[p] != -1 && !dominates(b, p)) forward_in_deg[b]++;
+    vector<uint8_t> ends_with_ret(n, 0);
+    for (size_t b = 0; b < n; b++)
+        if (!fn.blocks[b].instructions.empty() && fn.blocks[b].instructions.back().opcode == MOpcode::Ret)
+            ends_with_ret[b] = 1;
+
+    vector<size_t> order;
+    order.reserve(n);
+    vector<uint8_t> placed(n, 0);
+    vector<vector<size_t>> ready(max_depth + 1);
+    auto emitBlock = [&](size_t u) {
+        placed[u] = 1;
+        order.push_back(u);
+        vector<size_t> newly_ready;
+        for (size_t s : succs[u]) {
+            if (placed[s] || dominates(s, u)) continue;
+            if (forward_in_deg[s] > 0) forward_in_deg[s]--;
+            if (forward_in_deg[s] == 0) newly_ready.push_back(s);
+        }
+        std::sort(newly_ready.begin(), newly_ready.end(), [&](size_t a, size_t b) {
+            if (ends_with_ret[a] != ends_with_ret[b]) return ends_with_ret[a] > ends_with_ret[b];
+            return a > b;
+        });
+        for (size_t s : newly_ready) ready[block_depth[s]].push_back(s);
+    };
+
+    emitBlock(0);
+    while (order.size() < rpo.size()) {
+        size_t next = kInvalid;
+        for (size_t d = max_depth + 1; d-- > 0; ) {
+            while (!ready[d].empty() && placed[ready[d].back()]) ready[d].pop_back();
+            if (!ready[d].empty()) {
+                next = ready[d].back();
+                ready[d].pop_back();
+                break;
+            }
+        }
+        if (next == kInvalid) {
+            for (size_t b : rpo) {
+                if (placed[b]) continue;
+                if (next == kInvalid || block_depth[b] > block_depth[next] ||
+                    (block_depth[b] == block_depth[next] && rpo_index[b] < rpo_index[next])) {
+                    next = b;
+                }
+            }
+        }
+        emitBlock(next);
+    }
+    for (size_t i = 0; i < n; i++) if (!placed[i]) order.push_back(i);
+
+    vector<MBlock> reordered;
+    reordered.reserve(n);
+    for (size_t idx : order) reordered.push_back(std::move(fn.blocks[idx]));
+    fn.blocks = std::move(reordered);
+    return;
+}
+
+void invertBranchesToFallthrough(MFunction& fn) {
+    for(size_t i = 0; i + 1 < fn.blocks.size(); i++) {
+        auto& block = fn.blocks[i];
+        auto& insts = block.instructions;
+        if(insts.size() < 2) continue;
+        auto& br = insts[insts.size() - 2];
+        auto& jmp = insts[insts.size() - 1];
+        if(!isConditionalBranch(br.opcode) || jmp.opcode != MOpcode::J) continue;
+        auto next_label = fn.blocks[i + 1].label;
+        auto br_target = symbolText(br.operands.at(2), MOperand::Kind::BlockLabel);
+        auto jmp_target = symbolText(jmp.operands.at(0), MOperand::Kind::BlockLabel);
+        if(br_target == next_label && jmp_target != next_label) {
+            br.opcode = invertBranch(br.opcode);
+            br.operands[2] = MOperand::makeBlockLabel(jmp_target);
+            jmp.operands[0] = MOperand::makeBlockLabel(next_label);
+        }
+    }
+    return ;
 }
 
 void relaxBranches(MFunction& fn) {

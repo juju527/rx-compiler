@@ -104,6 +104,12 @@ ExprKey makeExprKey(const IR::Instruction& inst) {
     return key;
 }
 
+struct MemKey {
+    OperandKey addr;
+    IR::TypeId mem_ty = IR::Void;
+    auto operator<=>(const MemKey&) const = default;
+};
+
 struct GVNPass {
     IR::Function& fn;
     CFGInfo cfg;
@@ -122,15 +128,35 @@ struct GVNPass {
     }
     void visitBlock(IR::BlockId b) {
         vector<ExprKey> ins;
+        map<MemKey, IR::Operand> mem_table;
         for(auto& inst: fn.blocks[b].instructions) {
             if(inst.opcode == IR::Opcode::Phi) continue;
             for(auto& op: inst.operands) rewriteOp(op);
+            if(inst.opcode == IR::Opcode::Call) { mem_table.clear(); continue; }
+            else if(inst.opcode == IR::Opcode::Store) {
+                mem_table.clear();
+                if(inst.operands.size() == 2 && inst.operands[0].type == inst.memory_type) {
+                    MemKey key{makeOperandKey(inst.operands[1]), inst.memory_type};
+                    mem_table[key] = inst.operands[0];
+                    continue;
+                }
+            }
+            else if(inst.opcode == IR::Opcode::Load) {
+                if(inst.result && inst.operands.size() == 1 && inst.result->type == inst.memory_type) {
+                    MemKey key{makeOperandKey(inst.operands[0]), inst.memory_type};
+                    auto it = mem_table.find(key);
+                    if(it != mem_table.end()) replace_map[inst.result->number] = it->second;
+                    else mem_table.emplace(std::move(key),*inst.result);
+                    continue;
+                }
+            }
             if(!inst.result || !isValueNumberable(inst.opcode)) continue;
             auto key = makeExprKey(inst);
             auto it = expr_table.find(key);
             if(it == expr_table.end()) expr_table.emplace(key, *inst.result), ins.push_back(std::move(key));
             else replace_map[inst.result->number] = it->second;
         }
+        mem_table.clear();
         for(auto child : dom.children[b]) visitBlock(child);
         for(auto& key: ins) expr_table.erase(key);
         return ;
