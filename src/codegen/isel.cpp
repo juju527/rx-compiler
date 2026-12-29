@@ -34,6 +34,41 @@ uint8_t memBytes(IR::TypeId type){
 
 bool fitsImm12(int64_t val) { return val >= -2048 && val < 2048;}
 
+struct UnsignedMagic {
+    uint32_t multiplier;
+    uint32_t shift;
+    bool add;
+};
+
+UnsignedMagic computeUnsignedMagic(uint32_t d) {
+    uint64_t nc = (1ULL << 32) - 1 - ((1ULL << 32) % d);
+    for(uint32_t s = 0; ; s++) {
+        uint64_t two_p = 1ULL << (32 + s);
+        uint64_t delta = d - (two_p % d);
+        if(nc * delta < two_p) {
+            uint64_t m = (two_p + delta) / d;
+            return {.multiplier = static_cast<uint32_t>(m), .shift = s, .add = m >= (1ULL << 32)};
+        }
+    }
+}
+
+struct SignedMagic {
+    uint32_t multiplier;
+    uint32_t shift;
+};
+
+SignedMagic computeSignedMagic(uint32_t a) {
+    uint64_t nc = (1ULL << 31) - 1 - ((1ULL << 31) % a);
+    for(uint32_t s = 0; ; s++) {
+        uint64_t two_p = 1ULL << (32 + s);
+        uint64_t delta = a - (two_p % a);
+        if(nc * delta < two_p) {
+            uint64_t m = (two_p + delta) / a;
+            return {.multiplier = static_cast<uint32_t>(m), .shift = s};
+        }
+    }
+}
+
 struct FunctionSelector{
     const IR::Module& module;
     const IR::Function& function;
@@ -50,6 +85,9 @@ struct FunctionSelector{
     };
     map<pair<IR::BlockId, IR::BlockId>, vector<PhiCopy>> edge_copies = {};
     uint32_t edge_block_counter = 0;
+
+    struct FoldedGep { IR::Operand root; int32_t offset = 0; };
+    map<uint32_t, FoldedGep> folded_gep = {};
 
     void emit(MInstruction inst) {
         if(current_block == nullopt) throw logic_error("no current block");
@@ -194,6 +232,177 @@ struct FunctionSelector{
         return false;
     }
 
+    void emitConstMulOrFallback(MOperand dst, MOperand val, uint32_t c) {
+        if(tryLowerConstMul(dst, val, c)) return ;
+        auto c_reg = MOperand::makeVReg(mfunction.newVReg());
+        emit({.opcode = MOpcode::Li, .operands = {c_reg, MOperand::makeImm(static_cast<int32_t>(c))}});
+        emit({.opcode = MOpcode::Mul, .operands = {dst, val, c_reg}});
+        return ;
+    }
+
+    void lowerConstDivRem(IR::Opcode op, MOperand dst, MOperand lhs, uint32_t d_raw) {
+        bool is_signed = (op == IR::Opcode::SDiv || op == IR::Opcode::SRem);
+        bool is_rem = (op == IR::Opcode::SRem || op == IR::Opcode::URem);
+
+        if(d_raw == 1u) {
+            if(is_rem) emit({.opcode = MOpcode::Mv, .operands = {dst, MOperand::makePhysReg(PhysReg::zero)}});
+            else emit({.opcode = MOpcode::Mv, .operands = {dst, lhs}});
+            return ;
+        }
+        if(is_signed && d_raw == 0xFFFFFFFFu) {
+            if(is_rem) emit({.opcode = MOpcode::Mv, .operands = {dst, MOperand::makePhysReg(PhysReg::zero)}});
+            else emit({.opcode = MOpcode::Sub, .operands = {dst, MOperand::makePhysReg(PhysReg::zero), lhs}});
+            return ;
+        }
+        if(!is_signed && d_raw >= 0x80000001u) {
+            auto d_reg = MOperand::makeVReg(mfunction.newVReg());
+            auto lt = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Li, .operands = {d_reg, MOperand::makeImm(static_cast<int32_t>(d_raw))}});
+            emit({.opcode = MOpcode::Sltu, .operands = {lt, lhs, d_reg}});
+            if(!is_rem) {
+                emit({.opcode = MOpcode::Xori, .operands = {dst, lt, MOperand::makeImm(1)}});
+                return ;
+            }
+            auto q = MOperand::makeVReg(mfunction.newVReg());
+            auto mask = MOperand::makeVReg(mfunction.newVReg());
+            auto sub = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Xori, .operands = {q, lt, MOperand::makeImm(1)}});
+            emit({.opcode = MOpcode::Sub, .operands = {mask, MOperand::makePhysReg(PhysReg::zero), q}});
+            emit({.opcode = MOpcode::And, .operands = {sub, mask, d_reg}});
+            emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, sub}});
+            return ;
+        }
+
+        if(!is_signed) {
+            if(std::has_single_bit(d_raw)) {
+                uint32_t k = std::countr_zero(d_raw);
+                if(!is_rem) {
+                    emit({.opcode = MOpcode::Srli, .operands = {dst, lhs, MOperand::makeImm(k)}});
+                }
+                else if(k <= 11) {
+                    emit({.opcode = MOpcode::Andi, .operands = {dst, lhs, MOperand::makeImm(static_cast<int32_t>((1u << k) - 1u))}});
+                }
+                else {
+                    auto t = MOperand::makeVReg(mfunction.newVReg());
+                    emit({.opcode = MOpcode::Slli, .operands = {t, lhs, MOperand::makeImm(32 - k)}});
+                    emit({.opcode = MOpcode::Srli, .operands = {dst, t, MOperand::makeImm(32 - k)}});
+                }
+                return ;
+            }
+
+            auto magic = computeUnsignedMagic(d_raw);
+            auto q = is_rem ? MOperand::makeVReg(mfunction.newVReg()) : dst;
+            auto m_reg = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Li, .operands = {m_reg, MOperand::makeImm(static_cast<int32_t>(magic.multiplier))}});
+            if(!magic.add) {
+                if(magic.shift == 0) {
+                    emit({.opcode = MOpcode::Mulhu, .operands = {q, lhs, m_reg}});
+                }
+                else {
+                    auto t = MOperand::makeVReg(mfunction.newVReg());
+                    emit({.opcode = MOpcode::Mulhu, .operands = {t, lhs, m_reg}});
+                    emit({.opcode = MOpcode::Srli, .operands = {q, t, MOperand::makeImm(magic.shift)}});
+                }
+            }
+            else {
+                auto t = MOperand::makeVReg(mfunction.newVReg());
+                auto u1 = MOperand::makeVReg(mfunction.newVReg());
+                auto u2 = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Mulhu, .operands = {t, lhs, m_reg}});
+                emit({.opcode = MOpcode::Sub, .operands = {u1, lhs, t}});
+                emit({.opcode = MOpcode::Srli, .operands = {u2, u1, MOperand::makeImm(1)}});
+                if(magic.shift > 1) {
+                    auto u3 = MOperand::makeVReg(mfunction.newVReg());
+                    emit({.opcode = MOpcode::Add, .operands = {u3, u2, t}});
+                    emit({.opcode = MOpcode::Srli, .operands = {q, u3, MOperand::makeImm(magic.shift - 1)}});
+                }
+                else {
+                    emit({.opcode = MOpcode::Add, .operands = {q, u2, t}});
+                }
+            }
+            if(is_rem) {
+                auto prod = MOperand::makeVReg(mfunction.newVReg());
+                emitConstMulOrFallback(prod, q, d_raw);
+                emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, prod}});
+            }
+            return ;
+        }
+
+        int32_t d = static_cast<int32_t>(d_raw);
+        uint32_t abs_d = d < 0 ? 0u - d_raw : d_raw;
+
+        if(std::has_single_bit(abs_d)) {
+            uint32_t k = std::countr_zero(abs_d);
+            auto bias = MOperand::makeVReg(mfunction.newVReg());
+            if(k == 1) {
+                emit({.opcode = MOpcode::Srli, .operands = {bias, lhs, MOperand::makeImm(31)}});
+            }
+            else {
+                auto t0 = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Srai, .operands = {t0, lhs, MOperand::makeImm(k - 1)}});
+                emit({.opcode = MOpcode::Srli, .operands = {bias, t0, MOperand::makeImm(32 - k)}});
+            }
+            auto t1 = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Add, .operands = {t1, lhs, bias}});
+            if(!is_rem) {
+                if(d < 0) {
+                    auto q = MOperand::makeVReg(mfunction.newVReg());
+                    emit({.opcode = MOpcode::Srai, .operands = {q, t1, MOperand::makeImm(k)}});
+                    emit({.opcode = MOpcode::Sub, .operands = {dst, MOperand::makePhysReg(PhysReg::zero), q}});
+                }
+                else {
+                    emit({.opcode = MOpcode::Srai, .operands = {dst, t1, MOperand::makeImm(k)}});
+                }
+            }
+            else if(k <= 11) {
+                auto t2 = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Andi, .operands = {t2, t1, MOperand::makeImm(-static_cast<int32_t>(1u << k))}});
+                emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, t2}});
+            }
+            else {
+                auto q = MOperand::makeVReg(mfunction.newVReg());
+                auto t2 = MOperand::makeVReg(mfunction.newVReg());
+                emit({.opcode = MOpcode::Srai, .operands = {q, t1, MOperand::makeImm(k)}});
+                emit({.opcode = MOpcode::Slli, .operands = {t2, q, MOperand::makeImm(k)}});
+                emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, t2}});
+            }
+            return ;
+        }
+
+        auto magic = computeSignedMagic(abs_d);
+        auto m_reg = MOperand::makeVReg(mfunction.newVReg());
+        auto cur = MOperand::makeVReg(mfunction.newVReg());
+        emit({.opcode = MOpcode::Li, .operands = {m_reg, MOperand::makeImm(static_cast<int32_t>(magic.multiplier))}});
+        emit({.opcode = MOpcode::Mulh, .operands = {cur, lhs, m_reg}});
+        if(magic.multiplier >= 0x80000000u) {
+            auto next = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Add, .operands = {next, cur, lhs}});
+            cur = next;
+        }
+        if(magic.shift > 0) {
+            auto next = MOperand::makeVReg(mfunction.newVReg());
+            emit({.opcode = MOpcode::Srai, .operands = {next, cur, MOperand::makeImm(magic.shift)}});
+            cur = next;
+        }
+        auto sign = MOperand::makeVReg(mfunction.newVReg());
+        emit({.opcode = MOpcode::Srli, .operands = {sign, lhs, MOperand::makeImm(31)}});
+        if(!is_rem && d > 0) {
+            emit({.opcode = MOpcode::Add, .operands = {dst, cur, sign}});
+            return ;
+        }
+        auto q_pos = MOperand::makeVReg(mfunction.newVReg());
+        emit({.opcode = MOpcode::Add, .operands = {q_pos, cur, sign}});
+        if(!is_rem) {
+            emit({.opcode = MOpcode::Sub, .operands = {dst, MOperand::makePhysReg(PhysReg::zero), q_pos}});
+        }
+        else {
+            auto prod = MOperand::makeVReg(mfunction.newVReg());
+            emitConstMulOrFallback(prod, q_pos, abs_d);
+            emit({.opcode = MOpcode::Sub, .operands = {dst, lhs, prod}});
+        }
+        return ;
+    }
+
     void lowerBinary(const IR::Instruction& inst) {
         if(!inst.result) throw logic_error("binary instruction has no result");
         auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
@@ -237,6 +446,10 @@ struct FunctionSelector{
                 break;
             }
             case IR::Opcode::SDiv: case IR::Opcode::UDiv: case IR::Opcode::SRem: case IR::Opcode::URem:{
+                if(inst.result->type == IR::I32 && rhs_op.kind == IR::OperandKind::Constant && rhs_op.number != 0) {
+                    lowerConstDivRem(inst.opcode, dst, lhs, rhs_op.number);
+                    break;
+                }
                 auto rhs = materializeOperand(rhs_op);
                 MOpcode opcode;
                 switch(inst.opcode){
@@ -389,6 +602,114 @@ struct FunctionSelector{
         return ;
     }
 
+    optional<int64_t> tryComputeConstGepOffset(const IR::Instruction& inst) const {
+        IR::TypeId cur_type_id = inst.memory_type;
+        int64_t offset = 0;
+        for(size_t i = 1; i < inst.operands.size(); i++){
+            const auto& idx_op = inst.operands.at(i);
+            if(idx_op.kind != IR::OperandKind::Constant) return nullopt;
+            if(i == 1){
+                uint32_t stride = module.type(cur_type_id).size;
+                offset += int64_t(static_cast<int32_t>(idx_op.number)) * int64_t(stride);
+                continue;
+            }
+            const auto& cur_type = module.type(cur_type_id);
+            if(cur_type.kind == IR::TypeKind::Struct){
+                size_t idx = idx_op.number;
+                offset += int64_t(cur_type.field_offsets.at(idx));
+                cur_type_id = cur_type.fields.at(idx);
+            }
+            else if(cur_type.kind == IR::TypeKind::Array){
+                uint32_t elem_size = module.type(cur_type.element).size;
+                offset += int64_t(static_cast<int32_t>(idx_op.number)) * int64_t(elem_size);
+                cur_type_id = cur_type.element;
+            }
+            else return nullopt;
+        }
+        return offset;
+    }
+
+    void collectFoldedGeps() {
+        struct RawGep { IR::Operand base; int64_t off; };
+        map<uint32_t, RawGep> raw_gep;
+        for(const auto& block: function.blocks){
+            for(const auto& inst: block.instructions){
+                if(inst.opcode != IR::Opcode::GEP || !inst.result) continue;
+                auto off = tryComputeConstGepOffset(inst);
+                if(off != nullopt) raw_gep[inst.result->number] = {inst.operands.at(0), *off};
+            }
+        }
+        if(raw_gep.empty()) return ;
+
+        for(const auto& [reg, info]: raw_gep){
+            IR::Operand cur = info.base;
+            int64_t total = info.off;
+            optional<FoldedGep> best = nullopt;
+            for(size_t step = 0; step <= raw_gep.size(); step++){
+                if(lookupAlloca(cur) != nullopt){
+                    if(total >= INT32_MIN && total <= INT32_MAX) best = FoldedGep{cur, int32_t(total)};
+                }
+                else if((cur.kind == IR::OperandKind::Register || cur.kind == IR::OperandKind::Parameter) && fitsImm12(total))
+                    best = FoldedGep{cur, int32_t(total)};
+                if(cur.kind == IR::OperandKind::Register){
+                    auto it = raw_gep.find(cur.number);
+                    if(it != raw_gep.end()){
+                        total += it->second.off;
+                        cur = it->second.base;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if(best != nullopt) folded_gep[reg] = *best;
+        }
+        if(folded_gep.empty()) return ;
+
+        bool changed = true;
+        auto evict = [&](const IR::Operand& op) {
+            if(op.kind == IR::OperandKind::Register && folded_gep.erase(op.number) > 0) changed = true;
+        };
+        auto evictRootIfFolded = [&](const IR::Operand& op) {
+            if(op.kind != IR::OperandKind::Register) return ;
+            auto it = folded_gep.find(op.number);
+            if(it != folded_gep.end()){
+                IR::Operand root = it->second.root;
+                evict(root);
+            }
+        };
+        while(changed){
+            changed = false;
+            for(const auto& block: function.blocks){
+                for(const auto& inst: block.instructions){
+                    if(inst.opcode == IR::Opcode::GEP && inst.result && folded_gep.contains(inst.result->number)){
+                        evictRootIfFolded(*inst.result);
+                        continue;
+                    }
+                    if(inst.opcode == IR::Opcode::Load){
+                        evictRootIfFolded(inst.operands.at(0));
+                        continue;
+                    }
+                    if(inst.opcode == IR::Opcode::Store){
+                        evict(inst.operands.at(0));
+                        evictRootIfFolded(inst.operands.at(1));
+                        continue;
+                    }
+                    for(const auto& op: inst.operands) evict(op);
+                }
+                if(block.terminator != nullopt) for(const auto& op: block.terminator->operands) evict(op);
+            }
+        }
+        return ;
+    }
+
+    pair<IR::Operand, int32_t> resolveMemAddr(const IR::Operand& addr_op) const {
+        if(addr_op.kind == IR::OperandKind::Register){
+            auto it = folded_gep.find(addr_op.number);
+            if(it != folded_gep.end()) return {it->second.root, it->second.offset};
+        }
+        return {addr_op, 0};
+    }
+
     void lowerGEP(const IR::Instruction& inst) {
         if(!inst.result) throw logic_error("gep instruction has no result");
         IR::TypeId cur_type_id = inst.memory_type;
@@ -501,17 +822,19 @@ struct FunctionSelector{
                 lowerConvert(inst);
                 break;
             case IR::Opcode::GEP:
+                if(inst.result && folded_gep.contains(inst.result->number)) break;
                 lowerGEP(inst);
                 break;
             case IR::Opcode::Load:{
                 auto dst = MOperand::makeVReg(getVReg(inst.result -> number));
                 auto bytes = memBytes(inst.memory_type);
-                auto fi =lookupAlloca(inst.operands.at(0));
-                if(fi != nullopt) emit({.opcode = MOpcode::LoadFrame, .operands = {dst, MOperand::makeFrameIndex(*fi, 0)}, .mem_bytes = bytes});
+                auto [base_op, off] = resolveMemAddr(inst.operands.at(0));
+                auto fi = lookupAlloca(base_op);
+                if(fi != nullopt) emit({.opcode = MOpcode::LoadFrame, .operands = {dst, MOperand::makeFrameIndex(*fi, off)}, .mem_bytes = bytes});
                 else{
-                    auto base = materializeOperand(inst.operands.at(0));
-                    if(bytes == 1) emit({.opcode = MOpcode::Lbu, .operands = {dst, base, MOperand::makeImm(0)}});
-                    else if(bytes == 4) emit({.opcode = MOpcode::Lw, .operands = {dst, base, MOperand::makeImm(0)}});
+                    auto base = materializeOperand(base_op);
+                    if(bytes == 1) emit({.opcode = MOpcode::Lbu, .operands = {dst, base, MOperand::makeImm(off)}});
+                    else if(bytes == 4) emit({.opcode = MOpcode::Lw, .operands = {dst, base, MOperand::makeImm(off)}});
                     else throw logic_error("unsupported memory access size");
                 }
                 break;
@@ -519,12 +842,13 @@ struct FunctionSelector{
             case IR::Opcode::Store:{
                 auto val = materializeOperand(inst.operands.at(0));
                 auto bytes = memBytes(inst.memory_type);
-                auto fi = lookupAlloca(inst.operands.at(1));
-                if (fi != nullopt) emit({.opcode = MOpcode::StoreFrame, .operands = {val, MOperand::makeFrameIndex(*fi, 0)}, .mem_bytes = bytes});
+                auto [base_op, off] = resolveMemAddr(inst.operands.at(1));
+                auto fi = lookupAlloca(base_op);
+                if (fi != nullopt) emit({.opcode = MOpcode::StoreFrame, .operands = {val, MOperand::makeFrameIndex(*fi, off)}, .mem_bytes = bytes});
                 else{
-                    auto base = materializeOperand(inst.operands.at(1));
-                    if(bytes == 1) emit({.opcode = MOpcode::Sb, .operands = {val, base, MOperand::makeImm(0)}});
-                    else if(bytes == 4) emit({.opcode = MOpcode::Sw, .operands = {val, base, MOperand::makeImm(0)}});
+                    auto base = materializeOperand(base_op);
+                    if(bytes == 1) emit({.opcode = MOpcode::Sb, .operands = {val, base, MOperand::makeImm(off)}});
+                    else if(bytes == 4) emit({.opcode = MOpcode::Sw, .operands = {val, base, MOperand::makeImm(off)}});
                     else throw logic_error("unsupported memory access size");
                 }
                 break;
@@ -719,6 +1043,7 @@ struct FunctionSelector{
             auto fi = mfunction.addFrame({.kind = FrameObject::Kind::LocalAlloca, .size = type.size, .alignment = type.align});
             alloca_frame[alloca.result -> number] = fi;
         }
+        collectFoldedGeps();
         size_t param_cnt = function.signature.parameters.size();
         current_block = 0;
         param_vregs.reserve(param_cnt);

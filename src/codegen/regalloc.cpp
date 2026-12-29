@@ -346,7 +346,7 @@ vector<size_t> linearScanRegisters(const IntervalInfo& info, AllocationPlan& pla
     const auto& intervals = info.intervals;
     const auto& fixed = info.fixed;
     array<PhysReg,12> kCallerRegs = {PhysReg::t3, PhysReg::t4, PhysReg::t5, PhysReg::t6, PhysReg::a7, PhysReg::a6, PhysReg::a5, PhysReg::a4, PhysReg::a3, PhysReg::a2, PhysReg::a1, PhysReg::a0};
-    array<PhysReg,12> kCalleeRegs = {PhysReg::s0, PhysReg::s1, PhysReg::s2, PhysReg::s3, PhysReg::s4, PhysReg::s5, PhysReg::s6, PhysReg::s7, PhysReg::s8, PhysReg::s9, PhysReg::s10, PhysReg::s11};
+    array<PhysReg,14> kCalleeRegs = {PhysReg::s0, PhysReg::s1, PhysReg::s2, PhysReg::s3, PhysReg::s4, PhysReg::s5, PhysReg::s6, PhysReg::s7, PhysReg::s8, PhysReg::s9, PhysReg::s10, PhysReg::s11, PhysReg::gp, PhysReg::tp};
     uint32_t free_mask = 0;
     vector<size_t> active, spill;
     auto take_reg = [&](const LiveInterval& cur, const auto& pool) -> optional<PhysReg> {
@@ -453,9 +453,14 @@ void assignSpillSlots(MFunction& fn, const vector<LiveInterval>& intervals, vect
     return ;
 }
 
+constexpr array<PhysReg, 2> kScratch = {PhysReg::t0, PhysReg::t1};
+
 void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
     uint32_t callee_mask = 0;
     for(auto& block : fn.blocks) {
+        array<optional<uint32_t>, 2> cached = {nullopt, nullopt};
+        size_t last_used = 1;
+
         vector<MInstruction> rewritten;
         rewritten.reserve(block.instructions.size() * 2);
         for(const auto& inst : block.instructions) {
@@ -468,9 +473,8 @@ void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
             const auto roles = operandRoles(inst.opcode);
             auto newinst = inst;
 
-            size_t used_scratch = 0;
-            uint32_t scratch_vreg = 0;
-            PhysReg scratch_preg = PhysReg::zero;
+            array<bool, 2> locked = {false, false};
+            vector<size_t> miss_uses;
             for(size_t idx : roles.uses) {
                 const MOperand& op = inst.operands.at(idx);
                 if(op.kind != MOperand::Kind::VReg) continue;
@@ -483,22 +487,26 @@ void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
                         break;
                     }
                     case VRegLocation::Kind::Spill: {
-                        if(used_scratch > 1) throw logic_error("too many scratch registers needed");
-                        if(used_scratch){
-                            if(scratch_vreg == op.vreg) newinst.operands[idx] = MOperand::makePhysReg(scratch_preg);
-                            else {
-                                rewritten.push_back({.opcode = MOpcode::LoadFrame, .operands = {MOperand::makePhysReg(PhysReg::t1), MOperand::makeFrameIndex(loc.frame_index, 0)}, .mem_bytes = 4});
-                                newinst.operands[idx] = MOperand::makePhysReg(PhysReg::t1);
-                            }
-                        }
-                        else{
-                            scratch_vreg = op.vreg;scratch_preg = PhysReg::t0;
-                            rewritten.push_back({.opcode = MOpcode::LoadFrame, .operands = {MOperand::makePhysReg(scratch_preg), MOperand::makeFrameIndex(loc.frame_index, 0)}, .mem_bytes = 4});
-                            newinst.operands[idx] = MOperand::makePhysReg(scratch_preg);
-                        }
-                        used_scratch++;
+                        auto fi = loc.frame_index;
+                        if(cached[0] == fi) newinst.operands[idx] = MOperand::makePhysReg(kScratch[0]), locked[0] = true, last_used = 0;
+                        else if(cached[1] == fi) newinst.operands[idx] = MOperand::makePhysReg(kScratch[1]), locked[1] = true, last_used = 1;
+                        else miss_uses.push_back(idx);
                         break;
                     }
+                }
+            }
+            for(auto idx : miss_uses) {
+                auto fi = plan.at(inst.operands[idx].vreg).frame_index;
+                if(cached[0] == fi || cached[1] == fi) newinst.operands[idx] = MOperand::makePhysReg(cached[0] == fi ? kScratch[0] : kScratch[1]);
+                else {
+                    size_t slot = 0;
+                    if(!locked[0] && !locked[1]) slot = (cached[0] != nullopt && cached[1] != nullopt) ? last_used ^ 1 : (cached[0] == nullopt ? 0 : 1);
+                    else if(!locked[0]) slot = 0;
+                    else if(!locked[1]) slot = 1;
+                    else throw logic_error("both scratch registers locked");
+                    newinst.operands[idx] = MOperand::makePhysReg(kScratch[slot]);
+                    rewritten.push_back({.opcode = MOpcode::LoadFrame, .operands = {MOperand::makePhysReg(kScratch[slot]), MOperand::makeFrameIndex(fi, 0)}, .mem_bytes = 4});
+                    cached[slot] = fi, locked[slot] = true, last_used = slot;
                 }
             }
             optional<uint32_t> spill_def_fi = nullopt;
@@ -519,6 +527,12 @@ void rewriteFunction(MFunction& fn, const AllocationPlan& plan){
             }
             if(!(newinst.opcode == MOpcode::Mv && newinst.operands[0].preg == newinst.operands[1].preg)) rewritten.push_back(std::move(newinst));
             if(spill_def_fi != nullopt) rewritten.push_back({.opcode = MOpcode::StoreFrame, .operands = {MOperand::makePhysReg(PhysReg::t0), MOperand::makeFrameIndex(*spill_def_fi, 0)}, .mem_bytes = 4});
+            
+            if(inst.opcode == MOpcode::Call) cached = {nullopt, nullopt};
+            if(spill_def_fi != nullopt) {
+                cached[0] = *spill_def_fi, last_used = 0;
+                if(cached[1] == *spill_def_fi) cached[1] = nullopt;
+            }
         }
         block.instructions = std::move(rewritten);
     }

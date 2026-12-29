@@ -75,7 +75,7 @@ struct  InstCombinePass {
     vector<Site> def_site;
     map<uint32_t, IR::Operand> replace_map;
     bool changed = false;
-    explicit InstCombinePass(IR::Function& fn): fn(fn), cfg(buildCFG(fn)), def_site(fn.next_value) {}
+    explicit InstCombinePass(IR::Function& fn): fn(fn), cfg(buildCFG(fn)), def_site(fn.next_value){}
 
     void buildDefs() {
         for(size_t b = 0; b < fn.blocks.size(); b++) {
@@ -96,7 +96,7 @@ struct  InstCombinePass {
         return ;
     }
     const IR::Instruction* getDefInst(const IR::Operand& op) {
-        if(op.kind != IR::OperandKind::Register) return nullptr;
+        if(op.kind != IR::OperandKind::Register || op.number >= def_site.size()) return nullptr;
         auto d = def_site[op.number];
         if(d.block == kNoDef) return nullptr;
         return &fn.blocks[d.block].instructions[d.inst_idx];
@@ -190,6 +190,10 @@ struct  InstCombinePass {
                 if(def_inst && def_inst->opcode == IR::Opcode::ZExt && def_inst->operands[0].type == inst.result->type) return def_inst->operands[0];
                 break;
             }
+            case IR::Opcode::GEP: {
+                if(inst.operands.size() == 2 && isConstVal(inst.operands[1], 0)) return inst.operands[0];
+                break;
+            }
             default: break;
         }
         return nullopt;
@@ -262,6 +266,53 @@ struct  InstCombinePass {
         return local;
     }
 
+    bool splitIndexedGepOffset() {
+        bool flag = false;
+        def_site.assign(fn.next_value, {});
+        buildDefs();
+        auto elemStride = [&](IR::TypeId ty) -> int64_t {
+            if(ty == IR::I1 || ty == IR::I8) return 1;
+            if(ty == IR::I32 || ty == IR::Ptr) return 4;
+            return 0;
+        };
+        for(auto b : cfg.rpo) {
+            auto& block = fn.blocks[b];
+            bool tag = false;
+            vector<IR::Instruction> newinst;newinst.reserve(block.instructions.size());
+            for(size_t i = 0; i < block.instructions.size(); i++) {
+                auto &inst = block.instructions[i];
+                if(inst.opcode != IR::Opcode::GEP || inst.result == nullopt || inst.operands.size() != 2) {
+                    newinst.push_back(inst);
+                    continue;
+                }
+                int64_t stride = elemStride(inst.memory_type);
+                if(stride == 0) {newinst.push_back(inst); continue;}
+                auto def = getDefInst(inst.operands[1]);
+                if(def && def->operands.size() == 2 && def->result->type == IR::I32) {
+                    if(def->opcode == IR::Opcode::Add || def->opcode == IR::Opcode::Sub) {
+                        if(isConstant(def->operands[1])) {
+                            int64_t c = (int32_t)(def->operands[1].number);
+                            int64_t delta = (def->opcode == IR::Opcode::Add ? c : -c);
+                            int64_t off = delta * stride;
+                            if(off != 0 && off >= -2048 && off < 2048) {
+                                IR::Operand tmp{.type = IR::Ptr, .kind = IR::OperandKind::Register, .number = fn.next_value++};
+                                IR::Instruction newgep{.opcode = IR::Opcode::GEP, .result = tmp, .operands = {inst.operands[0], def->operands[0]}, .memory_type = inst.memory_type,};
+                                newinst.push_back(newgep);
+                                inst.operands[0] = tmp, inst.operands[1] = IR::constant(IR::I32, delta);
+                                newinst.push_back(inst);
+                                tag = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                newinst.push_back(inst);
+            }
+            if(tag) block.instructions = std::move(newinst), flag = true;
+        }
+        return flag;
+    }
+
     bool run() {
         buildDefs();
         for(auto b : cfg.rpo) {
@@ -296,19 +347,22 @@ struct  InstCombinePass {
                 }
             }
         }
-        if(replace_map.empty()) return changed;
-        for(size_t b = 0; b < fn.blocks.size(); b++) {
-            auto& block = fn.blocks[b];
-            vector<IR::Instruction> new_insts;new_insts.reserve(block.instructions.size());
-            for(auto& inst : block.instructions) {
-                for(auto& op : inst.operands) rewriteOp(op);
-                if(inst.result && replace_map.contains(inst.result->number)) continue;
-                new_insts.push_back(std::move(inst));
+        if(!replace_map.empty()) {
+            for(size_t b = 0; b < fn.blocks.size(); b++) {
+                auto& block = fn.blocks[b];
+                vector<IR::Instruction> new_insts;new_insts.reserve(block.instructions.size());
+                for(auto& inst : block.instructions) {
+                    for(auto& op : inst.operands) rewriteOp(op);
+                    if(inst.result && replace_map.contains(inst.result->number)) continue;
+                    new_insts.push_back(std::move(inst));
+                }
+                if(block.terminator) for(auto& op : block.terminator->operands) rewriteOp(op);
+                block.instructions = std::move(new_insts);
             }
-            if(block.terminator) for(auto& op : block.terminator->operands) rewriteOp(op);
-            block.instructions = std::move(new_insts);
+            changed = true;
         }
-        return true;
+        changed |= splitIndexedGepOffset();
+        return changed;
     }
 };
 

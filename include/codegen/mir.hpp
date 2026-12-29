@@ -49,7 +49,7 @@ struct MOperand {
 };
 
 enum class MOpcode : uint8_t {
-    Add, Sub, Sll, Slt, Sltu, Xor, Srl, Sra, Or, And, Mul, Div, Divu, Rem, Remu,
+    Add, Sub, Sll, Slt, Sltu, Xor, Srl, Sra, Or, And, Mul, Mulh, Mulhu, Div, Divu, Rem, Remu,
     Addi, Slti, Sltiu, Xori, Ori, Andi, Slli, Srli, Srai,
     Mv, Seqz, Snez,
     Lui, Li, La, AddrOfFrame, LoadFrame,

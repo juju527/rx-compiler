@@ -1,6 +1,6 @@
 # Optimization 阶段总体架构与实施路线图
 
-本文规划 Rx 编译器（目标架构 RV32IM / ILP32，模拟器 REIMU，C++20）第 16 周 Optimization 阶段的整体架构、IR 扩展契约、关键正确性边界与分阶段里程碑路线图（O1–O6）。
+本文规划 Rx 编译器（目标架构 RV32IM / ILP32，模拟器 REIMU，C++20）第 16 周 Optimization 阶段的整体架构、IR 扩展契约、关键正确性边界与分阶段里程碑路线图（O1–O9）。
 
 > [!NOTE]
 > **命名空间与目录约定**：沿用仓库既有代码命名（[ir.hpp](../include/ir/ir.hpp) 为 `rx::IR`，[codegen.hpp](../include/codegen/codegen.hpp) 为 `rx::Codegen`），中端优化层建议置于独立的 `rx::opt` 命名空间（`include/opt/`、`src/opt/`）。`rx::opt` 仅消费并原地改写 `rx::IR::Module`，不回读 AST / Semantic / ANTLR 对象；且始终维持 `rx::IR::writeLLVM` 产出可被 Clang 22 编译通过的合法 LLVM IR，以便作为差分测试预言机。
@@ -12,18 +12,20 @@
 
 ## 1. 阶段目标、硬性约束与 REIMU 真实代价模型
 
-### 1.1 评分权重与六个必选优化项
+### 1.1 评分权重与核心优化项
 
-根据 [request.md](../request.md) 第 1、3 条，第 16 周占总评 **50%**（通过测试 **35%** + REIMU 性能排名 **15%**），以下 **6 个必选优化**不仅影响排名，也会作为专门的通过测试点出现：
+根据 [request.md](../request.md) 第 1、3 条，第 16 周占总评 **50%**（通过测试 **35%** + REIMU 性能排名 **15%**），以下 **5 个核心优化项**覆盖本仓库落地的全部必选与基础优化：
 
-| 必选优化项 | 验收/测试聚焦点 | 规划主要落点 |
+| 优化项 | 验收/测试聚焦点 | 主要落点 |
 | --- | --- | --- |
-| **1. 寄存器分配** | 循环高频变量不溢出、跨调用保存代价、多参数/长活期压力 | `src/codegen/regalloc.cpp`（升级循环深度加权与 IRC 图着色） |
+| **1. 寄存器分配** | 循环高频变量不溢出、跨调用保存代价、多参数/长活期压力 | `src/codegen/regalloc.cpp`（循环深度加权 LinearScan + `IncomingArg` 槽复用 + 块内缓存 + 拷贝合并） |
 | **2. 函数内联** | 消去小函数/标量包装函数调用开销、解锁过程内 SSA/常量折叠，同时避免代码爆炸 | `src/opt/inline.cpp` |
 | **3. 死代码消除 (DCE)** | 清理不可达块、无副作用死指令、死分支与仅写不读的死 `Alloca`/调用 | `src/opt/dce.cpp` + `src/opt/simplify_cfg.cpp` |
 | **4. 常量传播 (SCCP)** | 跨基本块/穿过 `Phi` 的稀疏条件常量传播、常量分支裁剪与代数折叠 | `src/opt/sccp.cpp` + `src/opt/instcombine.cpp` |
-| **5. 尾递归优化 (TRE)** | 深度尾递归（如十万级递归深度）在 1 MiB 栈下不溢出；互尾调用跳转 | `src/opt/tre.cpp`（IR 自尾递归转循环）+ 可选后端 `Tail` |
-| **6. 除法模数优化** | 2 的幂次移位/掩码 + 非 2 的幂常量 Granlund-Montgomery 魔数乘法，覆盖正负/无符号边界 | `src/codegen/isel.cpp`（或专用降级 Pass）+ `mir/emit` |
+| **5. 除法模数优化** | 2 的幂次移位/掩码 + 非 2 的幂常量 Granlund-Montgomery 魔数乘法，覆盖正负/无符号边界 | `src/codegen/isel.cpp` + `mir/emit` |
+
+> [!NOTE]
+> **范围调整说明**：因课程要求调整，且经实测扫描 13 道 `official:optimization` 基准题优化后均不含尾递归，**已移除尾递归优化（TRE）**；O7–O9 阶段全力聚焦于将 13 题等权对标 Rust 的几何平均得分推进至 `1.00–1.20+`。
 
 ### 1.2 REIMU 硬件与周期权重模型（实码核对）
 
@@ -49,7 +51,6 @@
 在引入任何新汇编指令前，已直接核对 REIMU 源码：
 
 - **高位乘法（`mulh` / `mulhu` / `mulhsu`）**：[command.cpp](../vendor/REIMU/src/assembly/command.cpp)（L235–237）、[command.h](../vendor/REIMU/include/riscv/command.h)（L45–47, L71–73）与 [executable.h](../vendor/REIMU/include/simulation/executable.h)（L94–105）均完整实现了 64 位符号/无符号高 32 位乘法，且周期权重与 `mul` 同为 **4**。可用于 Granlund-Montgomery 常数除模优化。
-- **尾调用伪指令（`tail`）**：[command.cpp](../vendor/REIMU/src/assembly/command.cpp)（L299）与 [relaxation.cpp](../vendor/REIMU/src/linker/relaxation.cpp)（L198）均完整支持 `tail symbol`（作为非自尾递归的互尾调用增强备选）。
 - **REIMU 移位 `& 31` 怪癖**：[executable.h](../vendor/REIMU/include/simulation/executable.h)（L71, 75, 79）执行 `sll`/`srl`/`sra` 时未对 `rs2` 做 `& 31`。当前 [expressions.cpp](../src/ir/expressions.cpp)（L124）会在非常量移位前发射 `And(..., 31)`，而 [isel.cpp](../src/codegen/isel.cpp)（L149–153）仅对常量移位显式掩码。**优化 Pass 严禁在未证明移位量 `< 32` 时删除该 `And(..., 31)`**，且后续可在 `isel.cpp` 增加兜底保护或模式匹配识别。
 
 ---
@@ -112,16 +113,18 @@ Rx 源码 → AST → Semantic → rx::IR::lower
 rx::opt::optimize(IR::Module, OptOptions)                   │
   ├─ IR::verify (每个 Pass 后调试校验)                       │
   ├─ 阶段 A: SimplifyCFG → mem2reg → SCCP/InstCombine/DCE   │
-  ├─ 阶段 B: Inline(含 rx.rt.equal) → 小memmove/SROA (TRE 后置至 O6) │
-  ├─ 阶段 C: 二次 mem2reg → SimplifyCFG/SCCP/GVN/LICM/DCE   │
+  ├─ 阶段 B: Inline(含 rx.rt.equal) → 小memmove/SROA
+  ├─ 阶段 C: 二次 mem2reg → SimplifyCFG/SCCP/GVN/LICM/DCE
+  ├─ 阶段 D (O7–O9): Loop Rotation → If-Conversion (Select) → LocalMem (Store->Load) → Loop Unroll
   └─ 输出合法 SSA IR（可交 Clang 22 跑黄金对照）             │
       └──────────────────────────┬──────────────────────────┘
                                  ▼
                   rx::Codegen::compile(IR::Module)
                     ├─ Out-of-SSA (关键边分裂 + Phi 并行拷贝消解)
-                    ├─ isel.cpp (25 指令 + 常数除模展开 + 寻址折叠)
-                    ├─ regalloc.cpp (SpillAll / LinearScan / IRC)
-                    └─ frame.cpp & emit.cpp (机器窥孔 + 分支松弛)
+                    ├─ isel.cpp (25 指令 + 常数除模/乘展开 + 寻址折叠 + Select 无分支降级)
+                    ├─ MIR Li 外提 / 叶子快路径去压栈 (Shrink-Wrapping)
+                    ├─ regalloc.cpp (循环深度加权 LinearScan + 拷贝合并)
+                    └─ frame.cpp & emit.cpp (分支反转消 j + 冷块后置 + 分支松弛)
                                  │
                                  ▼
                          RV32IM 汇编 → REIMU
@@ -133,12 +136,12 @@ rx::opt::optimize(IR::Module, OptOptions)                   │
 
 | 层级 | 建议路径 | 计划职责 |
 | --- | --- | --- |
-| **IR 扩展** | `include/ir/ir.hpp`, `src/ir/printer.cpp` | 在 `IR::Opcode` 增加 `Phi`；补全 `writeLLVM` 打印 `phi <ty> [ %v, %b ], ...` |
+| **IR 扩展** | `include/ir/ir.hpp`, `src/ir/printer.cpp` | 在 `IR::Opcode` 增加 `Phi` 与 `Select`（O8 引入）；补全 `writeLLVM` 打印 `phi <ty> [ %v, %b ], ...` 与 `select i1` |
 | **优化公开入口** | `include/opt/opt.hpp` | `OptLevel` / `OptOptions`（各 Pass 开关、内联阈值、是否开启自检）与 `optimize(IR::Module&, OptOptions)` |
 | **分析基础设施** | `include/opt/analysis.hpp`, `src/opt/cfg.cpp` | `CFG`（前驱/后继/RPO）、`DomTree`（Cooper-Harvey-Kennedy 支配树与 DF）、`LoopInfo`（自然循环与深度）、基础 `AliasInfo` |
 | **IR 校验器** | `include/opt/verify.hpp`, `src/opt/verify.cpp` | `verify(const IR::Module&)`：独立检查 SSA 单定义、支配性、`Phi` 合法性、CFG 闭合与类型匹配 |
-| **中端优化 Pass** | `include/opt/passes.hpp`, `src/opt/*.cpp` | `mem2reg`、`simplify_cfg`、`sccp`、`dce`、`instcombine`、`inline`、`tre`、`sroa`、`gvn`、`licm` |
-| **后端协同** | `include/codegen/mir.hpp`, `src/codegen/{mir,isel,regalloc,emit}.cpp` | 新增 `Mulh`/`Mulhu`（可选 `Tail`）；Out-of-SSA 降级；除模常量展开；访存折叠；加权寄存器分配与窥孔 |
+| **中端优化 Pass** | `include/opt/passes.hpp`, `src/opt/*.cpp` | `mem2reg`、`simplify_cfg`、`sccp`、`dce`、`instcombine`、`inline`、`sroa`、`gvn`、`licm`、`loop_rotate`、`if_convert`、`local_mem`、`loop_unroll` |
+| **后端协同** | `include/codegen/mir.hpp`, `src/codegen/{mir,isel,regalloc,emit}.cpp` | 新增 `Mulh`/`Mulhu`；Out-of-SSA 降级；除模/乘常量展开；访存折叠；`Li` 外提；拷贝合并；分支反转消 `j`；递归叶子快路径去压栈 |
 
 ### 3.3 `Opcode::Phi` 最小 IR 契约
 
@@ -180,8 +183,8 @@ enum class Opcode {
 
 1. **`b0` 永不可被跳转进入（最致命后端约束）**：
    [frame.cpp](../src/codegen/frame.cpp)（L129）仅在 `blocks[0]` 顶部插入函数序言，[emit.cpp](../src/codegen/emit.cpp)（L182）对 `i == 0` 不输出块标签，[isel.cpp](../src/codegen/isel.cpp)（L463）在 `b0` 顶部接收入口参数。因此：
-   - 任何优化（`SimplifyCFG`、`TRE`、`Inline`）**严禁构造指向 `b0` 的跳转/分支/回边**；
-   - `TRE` 必须创建或使用独立的循环头块 `b1`（`b0` 只负责一次性的参数接收与跳转到 `b1`）；
+   - 任何优化（`SimplifyCFG`、`Inline`、`LICM`、`Loop Rotation`）**严禁构造指向 `b0` 的跳转/分支/回边**；
+   - `LICM` / `Loop Rotation` 创建的预备头不得指向 `b0` 且 `b0` 不可含 `Phi`；
    - `Inline` 必须把被调方 `b0` 映射为调用方普通块，并将其 `allocas` 全部提升并入调用方 `Function::allocas`。
 2. **Out-of-SSA 关键边（Critical Edge）、Lost-Copy 与 Swap-Cycle**：
    - 若边 $P \to S$ 中 $P$ 有多个后继且 $S$ 有多个前驱，直接把 `Phi` 拷贝插入 $P$ 末尾会在另一条分支上误写；同时 `isel.cpp` 的 `ICmp + CondBr` 融合也会被 `P` 末尾插入的拷贝打断。**标准解法：在 Out-of-SSA 前统一分裂所有含 `Phi` 后继的关键边**（在边中间插入只含 `Br S` 的跳板块），之后所有拷贝都安全落入唯一前驱的末尾。
@@ -189,7 +192,7 @@ enum class Opcode {
 3. **`rx.rt.equal.*` 内联时机与多轮 `mem2reg`**：
    如第 2 节实测所示，未内联 `rx.rt.equal.*` 前，大量局部标量因取地址传参无法被 `mem2reg` 提升。必须在“早期轻量清理 → 内联 `rx.rt.equal.*` → 死代码清理 → 再次 `mem2reg`”的顺序下协同工作。
 4. **函数内联的预算控制与递归防护**：
-   - 严禁直接内联自递归或递归环内的自身调用（自尾递归交给 `TRE`）；
+   - 严禁直接内联自递归或递归环内的自身调用；
    - 针对 `large-control-flow`（96 个 `step_*` 函数、每函数 12 次菱形分支）与多调用站点，设置基于“指令数 + 基本块数 + 调用方总规模上限”的内联预算（且对仅单次调用的小函数放宽限制），防止汇编体积膨胀触发大量分支跳板或超时。
 5. **别名分析必须宁保守勿激进**：
    以 `floyd-warshall` 的内层 `d[i*n+k] + d[k*n+j] < d[i*n+j]` 为例：当 `j == k` 或 `i == k` 时，不同索引表达式指向同一块堆内存！因此**不得在存在潜在写入的循环内盲目外提或跨写入复用堆数组元素的 Load**。只对**可严格证明互不别名**的对象（例如栈上 `Alloca` 的 `%rx.vec` 元数据头字段 `len`/`cap`/`data` 在无可变调用或仅对堆缓冲区 `data[idx]` 写入的循环内）做 Memory LICM。
@@ -200,24 +203,32 @@ enum class Opcode {
    任何 `InstCombine` / `SCCP` 化简都不得删去移位右操作数的 `& 31`，除非能静态证明该右操作数恒位于 `[0, 31]`。
 8. **跨平台（macOS Clang vs OJ Linux GCC）与确定性**：
    严禁依赖指针地址排序、未初始化内存或 `std::unordered_map` 遍历顺序决定优化顺序或生成 `%vN` 编号；所有工作表与图遍历均使用确定的 `BlockId` / `uint32_t` 索引容器，并在 `-std=c++20 -Wall -Wextra -Wpedantic -Wimplicit-fallthrough` 下保持 0 警告。
+9. **If-Conversion 投机求值安全边界**：
+   `If-Conversion` 将 `if cond { a } else { b }` 转为无分支 `Select` 时两侧表达式都会被执行，因此**仅允许对无副作用、无访存（`Load`/`Store`）、无调用（`Call`）且无除模（`SDiv`/`UDiv`/`SRem`/`URem`，防止投机除零）的纯算术菱形执行无分支化**，并须受 REIMU 代价阈值约束（例如双臂总代价 ≤ 10 周期）。
 
 ---
 
-## 5. 分阶段实施里程碑路线图（O1–O6）
+## 5. 分阶段实施里程碑路线图（O1–O9）
 
-按**依赖前置关系**与**真实 REIMU 周期收益梯度**，划分为 6 个渐进里程碑。每个里程碑都可以独立编译、运行全套正确性回归并测量 REIMU 周期变化：
+按**依赖前置关系**与**真实 REIMU 周期收益梯度**，划分为 9 个渐进里程碑。每个里程碑都可以独立编译、运行全套正确性回归并测量 REIMU 周期变化：
 
-| 里程碑 | 核心内容 | 覆盖必选优化 | 预期主导收益 |
+| 里程碑 | 核心内容 | 覆盖目标 / 定位 | 预期 / 实测主导收益 |
 | --- | --- | --- | --- |
 | **O1** | SSA 基础设施（`Opcode::Phi`、`IR::verify`、Out-of-SSA 并行拷贝消解、DomTree & `mem2reg`） | 基础设施（前置） | 消除未逃逸标量栈槽读写，`loop-state-merges` / `integer-mixing` / `live-state-calls` 首轮暴降 |
 | **O2** | 基础标量优化闭环（`SimplifyCFG`、`SCCP`、`DCE`/`ADCE`、`InstCombine`） | **#3 死代码消除**、**#4 常量传播** | 清理不可达块/死变量/常量分支与冗余位掩码，缩短代码并减少条件跳转 |
 | **O3** | 过程间与结构优化（`Inline`、小 `memmove` 展开 & `SROA`、多轮 `mem2reg` 收敛） | **#2 函数内联** | 解锁 `rx.rt.equal.*` 逃逸变量、消灭 `State`/`Vec` 小 `memmove` 拷贝并将 `Vec.data` 升进寄存器 |
-| **O4** | 中端冗余消除与循环不变外提（`GVN` 支配树 `CSE`、`LoopInfo` 自然循环检测、纯指令 `LICM`） | 性能与 O5 前置（提供循环深度） | 消除 `scalar-optimization` 重复计算与矩阵/图/模板循环内 `i*n`、`k*n`、`from*8`、`bias*9+17`，直打前 5 道落后用例 |
-| **O5** | 面向排名的后端核心提速（循环深度加权 RA + `IncomingArg` 槽复用 / 活跃空洞或 IRC、访存基址偏移折叠、廉价常数乘转移位加减） | **#1 寄存器分配（升级）** | 扭转 `matrix-multiply` / `floyd-warshall` 栈溢出、砍半 `live-state-calls` 栈参读写，单点最大化拉升 Rust 几何平均分 |
-| **O6** | 独立必选验收收官（`±2^k` & 魔数除模优化、`TRE` 尾递归优化）、专项压力测试、消融实验、OJ 双链检查与封版 | **#6 除法模数优化**、**#5 尾递归优化** + 全 6 项汇总验收 | `div`/`rem` 20 → 1~16 周期、深度尾递归零栈增长、稳拿 6/6 必选通过测试分并双工具链 0 警告封版 |
+| **O4** | 中端冗余消除与循环不变外提（`GVN` 支配树 `CSE`、`LoopInfo` 自然循环检测、纯指令 `LICM`） | 性能与 O5 前置（提供循环深度） | 消除 `scalar-optimization` 重复计算与矩阵/图/模板循环内 `i*n`、`k*n`、`from*8`、`bias*9+17` |
+| **O5** | 面向排名的后端核心提速（循环深度加权 LinearScan、`IncomingArg` 槽复用、块内 `t0`/`t1` 缓存、访存基址偏移折叠、廉价常数乘、`ICmp` 窥孔） | **#1 寄存器分配（升级）** | 扭转 `matrix-multiply` / `floyd-warshall` 栈溢出、砍半 `live-state-calls` 栈参读写，几何平均跃升至 **`0.9542`**（`15.797B`） |
+| **O6（已完成）** | 除法与模数优化（`±2^k` 移位/掩码 + 非 2 的幂 Granlund-Montgomery `mulh`/`mulhu` 魔数乘法，覆盖全符号与 `d == 0` 边界） | **#5 除法模数优化**（核心验收项） | 常量 `div`/`rem` 清零，`jacobi-stencil` 反超 Rust（总周期 `15.704B`，几何平均 **`0.9572`**，6/13 反超 Rust） |
+| **O7（规划中）** | 控制流布局、循环反转与后端基本功（分支反转消 `j` + 冷块后置、`Loop Rotation`、MIR 循环不变 `Li` 外提、LinearScan 拷贝合并 Hint） | 性能冲刺 Tier 1 | 消灭循环回边 `j`、32 位大常数重算与 `mv` 冗余，预计几何平均突破 **`~1.01–1.02`**（整体反超 `rustc`） |
+| **O8（规划中）** | 纯菱形无分支化（IR `Opcode::Select` + `If-Conversion` + 后端无分支掩码降级） | 性能冲刺 Tier 2 | 直打 REIMU 分支 10 周期 vs ALU 1 周期杠杆，同时击穿 `integer-mixing` / `scalar-optimization` / `loop-state-merges` / `large-control-flow`，预计几何平均冲至 **`~1.10+`**（10/13 反超 Rust） |
+| **O9（规划中）** | 访存转发、递归叶子快路径去压栈、热点循环展开与封版验收（块内 `Store->Load` 转发、Shrink-Wrapping / 冷递归体分离、小定长/简单热循环展开、专项测试与双工具链封版） | 性能冲刺 Tier 3–4 & 封版 | 直打 `recursive-heap-tree`（`-1.1B+`）、`live-state-calls`（`-84M`）与 `graph-bfs`（`j < 8`），预计几何平均冲至 **`~1.15–1.20+`**（11/13–13/13 反超 Rust），全量回归 + Clang/GCC 0 警告封版 |
 
 > [!NOTE]
-> **O4–O6 重排依据（面向 13 题等权 Rust 几何平均分）**：O3 收官后已达 **`0.7091`**，落后 Rust 最多的前 6 题（`matrix-multiply` **2.85×**、`floyd-warshall` **2.07×**、`scalar-optimization` **1.93×**、`jacobi-stencil` **1.87×**、`graph-bfs` **1.70×**、`live-state-calls` **1.69×**）瓶颈高度集中在“循环不变/重复纯计算 + 寄存器溢出 + 访存偏移/廉价常数乘”；而除法模数优化纯属后端独立降级、不影响中后端其他 Pass（反而在 `GVN` / `LICM` 之后更顺）。因此将 **O4** 聚焦中端 `GVN` + `LoopInfo` + 纯指令 `LICM`，**O5** 提前收割寄存器分配与短平快后端红利，**O6** 集中补齐 **#6 除模** 与 **#5 `TRE`** 两个正交必选验收项并封版。
+> **O7–O9 规划依据（基于 O6 完成后 `0.9572` 的 REIMU `.profile` 实测画像）**：O6 收官后 13 题中已反超 `rustc` **6 题**（`prime-sieve`、`merge-sort`、`floyd-warshall`、`knapsack`、`matrix-multiply`、`jacobi-stencil`），剩余 7 道落后题泾渭分明地分成两大战场：
+> - **战场 A（纯分支/算术，`mem% = 0%`，`br% + jmp% = 47%–66%`）**：`integer-mixing`（`0.684×`）、`loop-state-merges`（`0.802×`）、`scalar-optimization`（`0.829×`）、`large-control-flow`（`0.896×`）→ 由 **O7**（分支布局/循环反转/`Li` 外提/拷贝合并）+ **O8**（`If-Conversion`）重点突破；
+> - **战场 B（递归/访存，`mem% ≈ 95%`）**：`recursive-heap-tree`（`0.877×`，同块先写后读 + 50% 叶子调用保存恢复 `ra, s0..s3`）、`live-state-calls`（`0.906×`，50% 叶子调用保存恢复 `ra, s0..s11` + 栈参重读）→ 由 **O9**（块内 `Store->Load` 转发 + 叶子快路径去压栈）重点突破；
+> - **混合热点**：`graph-bfs`（`0.944×`，`while j < 8` 循环分支与回边）→ 由 **O7** + **O9**（小定长循环展开）突破。
 
 ### 各里程碑实施要点
 
@@ -238,36 +249,49 @@ enum class Opcode {
   2. **函数内联（`Inline`）**：
      - 优先无条件内联极小叶子/包装函数（如 `rx.rt.equal.*`、`next`、`mix`、`update` 等符合预算的函数），克隆基本块与 SSA 值映射（处理 `Phi` 目标块重定向），将被调方 `allocas` 合并到调用方 `Function::allocas`，将 `Ret` 改写为到续接块的 `Br`（或 `Phi` 汇合）。
      - 对多出口或大规模函数实施“指令/块数增量阈值 + 调用总规模上限”，保护 `large-control-flow` 不膨胀。
-  3. **多轮收敛管线与规划调整**：已形成 **`mem2reg → O2 (SCCP/InstCombine/SimplifyCFG/DCE) → DFE → Inline / SROA`** 外层迭代收敛闭环；因 13 个官方优化用例未测深层尾递归，**尾递归优化（`TRE`，必选 #5）已后置至 O6 统一补齐**，O3 在当前节点收官。
+  3. **多轮收敛管线**：已形成 **`mem2reg → O2 (SCCP/InstCombine/SimplifyCFG/DCE) → DFE → Inline / SROA`** 外层迭代收敛闭环，O3 在当前节点收官。
 
 - **O4：中端冗余消除与循环不变外提（`GVN` + `LoopInfo` + 纯指令 `LICM`）**
   1. **`GVN`（支配树前序 `CSE`）**：在支配树前序遍历上对纯算术、比较、`GEP`、转换表达式做规范化哈希消除（如 `scalar-optimization` 中的 `s.x * 3 + s.y * 5`、`floyd-warshall` 中的重复下标地址计算）。
   2. **自然循环检测（`LoopInfo`）与纯指令 `LICM`**：基于支配关系识别回边、自然循环体与循环嵌套深度，为循环插入安全预备头（`Preheader`，严守 `b0` 不可作为跳转/回边目标的约束），外提无副作用且操作数在循环外定义的纯算术/比较/`GEP` 指令（如 `i * n`、`k * n`、`bias * 9 + 17`、`from * 8` 等）。
   3. **关于 Memory LICM 的务实取舍**：O3 `Inline + SROA` 已将 7 道核心题的 `%rx.vec` 与扁平结构体彻底拆净（`struct_allocas = 0`, `fixed_memmove = 0`），`Vec.data` 已直接进入 SSA 寄存器，因此 O4 无需先引入复杂的别名分析 Memory LICM；如后续抽检仍有未拆结构体的只读元数据头加载，再按保守别名边界补充。
 
-- **O5：面向排名的后端核心提速（必选 #1 寄存器分配升级 + 短平快机器优化）**
-  1. **寄存器分配升级（`src/codegen/regalloc.cpp`，必选 #1）**：
-     - **循环深度 + 使用频次加权溢出代价**：在 MIR CFG 上复用自然循环识别思路计算循环嵌套深度，优先保住内层热循环的 `n`、`a.data`/`b.data`/`d.data`，宁可溢出外层冷路径 `len`/`cap`，直接收割 `matrix-multiply`（2.85×）、`floyd-warshall`（2.07×）、`graph-bfs`（1.70×）与 `jacobi-stencil`（1.87×）红利；
-     - **`IncomingArg` 栈槽直接复用**：针对 `live-state-calls`（33 参数递归跨双调用，1.69×），第 9–33 个栈参数若溢出直接复用调用方传入栈槽，避免入口 `LoadFrame` 后再多写一次 `SpillSlot`（每次多烧一轮 64 周期读+写）；
-     - **精确活跃空洞（Live Holes）或 IRC 图着色分配器**：进一步减少长活期伪冲突，并结合 `Phi` 拷贝消解与 `a0..a7` 提示减少 `Mv`。
-  2. **短平快后端收益项（`isel` / MIR 窥孔）**：
-     - **访存基址+常量偏移折叠**：将 `Addi ptr, off` + `Lw`/`Sw`/`Lbu`/`Sb` 折叠为 `Lw rd, off(ptr)`（重点打 `jacobi-stencil` 五点访存 `a[p - 1]`、`a[p + 1]`）；
-     - **廉价常数乘法强度削弱**：将 `* 3` / `* 5` / `* 9` / `* 17` / `* 31` / `* 33` 替换为 `slli + add/sub`（1–2 周期替代 `li + mul` 5–6 周期，重点打 `scalar-optimization`、`live-state-calls`、`recursive-heap-tree`）；
-     - （按实测收益取舍）内层循环归纳变量强度削弱与机器级窥孔 / 热回边 Fallthrough 布局。
+- **O5：面向排名的后端核心提速（已收官）**
+  1. **寄存器分配升级（`src/codegen/regalloc.cpp`）**：
+     - **循环深度加权 LinearScan**：在 MIR CFG 上构建 `preds` + `rpo` + `computeBlockDepth`，优先保住内层热循环高频变量，宁可溢出外层冷路径 `len`/`cap`；
+     - **`IncomingArg` 栈槽直接复用**：第 9–33 个栈参数若溢出且 `def_count == 1`，直接复用调用方传入栈槽，避免入口 `LoadFrame` 后再多写一次 `SpillSlot`；
+     - **块内 2-way LRU `t0`/`t1` 溢出加载缓存**：在 `rewriteFunction` 内复用同一基本块内重复引用的溢出槽加载结果，消除展开常数乘等场景的重复 64 周期 `lw (sp)`。
+  2. **短平快后端收益项（`isel` / `InstCombine`）**：
+     - **访存基址+常量偏移折叠**：`InstCombine` 处理单索引零偏移 `GEP` 与索引偏移拆分（`splitIndexedGepOffset`），`isel.cpp`（`collectFoldedGeps` + `resolveMemAddr`）将纯常量偏移 `GEP` 链直接折叠进 `Lw`/`Lbu`/`Sw`/`Sb` 与 `LoadFrame`/`StoreFrame`；
+     - **廉价常数乘法强度削弱**：`tryLowerConstMul` 覆盖 `0`/`1`/`-1`/`±2^k`/`-(2^k-1)`/`(2^k±1)<<m`/`-(2^k+1)`/`popcount==3`；
+     - **`ICmp` 零值/`imm12` 窥孔**：`lowerIcmp` 使用 `Seqz`/`Snez`/`Xori`/`Slti`/`Sltiu` 缩短比较序列。
+  3. **实测收官结果**：`15.797B`（`15,797,253,144` 周期），相对 O4 降 `4.292B`（`-21.36%`），**总周期首次反超 `Rust min`（`15.958B`）**，几何平均 **`0.9542`**（5/13 题反超 Rust）。
 
-- **O6：独立必选验收收官（必选 #6 除模 + 必选 #5 `TRE`）与封版**
-  1. **除法与模数优化（必选 #6）**：
-     - 在 `mir.hpp`/`mir.cpp`/`emit.cpp` 补齐 `Mulh`/`Mulhu`，在 `isel.cpp` 实现三层常量除模降级：
-       - **特例与边界**：`d == 0` 保留原指令、`1`、`-1`、无符号 `d >= 2^31 + 1` 快捷路径；
+- **O6：除法与模数优化（已收官）**
+  1. **三层常量除模降级**：
+     - 在 `mir.hpp`/`mir.cpp`/`emit.cpp` 补齐 `Mulh`/`Mulhu`，在 `isel.cpp` 实现 `lowerConstDivRem` 并通过 `emitConstMulOrFallback` 复用 `tryLowerConstMul`：
+       - **特例与边界**：`d == 0` 保留原指令、`1`、`-1`、无符号 `d >= 2^31 + 1` 无分支快捷路径；
        - **`±2^k`**：无符号 `k >= 12` 用 `slli + srli` 避开 `Andi` 12 位限制；有符号向零偏置且无符号取 `|d|` 防 `INT32_MIN` 溢出 UB；
        - **一般非 2 的幂 Granlund-Montgomery 魔数乘法**：含无符号 33 位溢出无进位变体与有符号 `M >= 2^31` 修正。
-     - 使用覆盖 `INT32_MIN..INT32_MAX` 与关键除数边界（`-1`/`1`/`±2^k`/`±3`/`±5`/`±7`/`±100`/`±127`/`±997`/`±1000`/`±1009`/`2^31±1`/`UINT32_MAX`）的专项单测验证 100% 比特等价。
-  2. **尾递归优化（`TRE`，必选 #5）**：
-     - 在 IR 层扫描直接自尾递归调用点（`Call` 本函数后紧接 `Ret`，或仅经过纯参数透传/无副作用合并即 `Ret`；注意 Rx 含间接返回值 `%p0` 的聚合返回函数若共享/透传目标地址也可识别）：创建独立于 `b0` 的循环头块 `b1`（`b0` 仅初始化并 `Br b1`），将尾递归调用改写为通过 `b1` 入口 `Phi` 更新参数并 `Br b1`，彻底消除栈帧与函数调用开销。
-     - （可选增强）针对**互尾递归**（`f` 尾调用 `g`、`g` 尾调用 `f`），在后端新增 `MOpcode::Tail`（恢复栈帧后 `tail g`）。
-  3. **专项测试与封版验收**：
-     - 编写覆盖全部 6 项必选优化的自定义测试集（放于 `tests/custom/opt/`），特别是极端深度尾递归（20w 层）、互尾递归、全边界常量除模、8 路旋转 `Phi`、含 `rx.rt.equal` 与大结构体嵌套数组切片。
-     - 在 GCC（Linux OJ 环境 / `-Wall -Wextra -Wpedantic`）与本地 Clang 上 0 警告构建，对齐 [config.mk](../config.mk) 与 CI 工作流，完成全量回归并固化最终周期演进记录。
+  2. **实测验证与收官结果**：
+     - 通过 10,604 个非 2 次幂除数代数校验与 11,040 次 REIMU 全边界 32 位实测（`d == 0` 保留、100% 比特精确，13 道优化题常量 `div`/`divu`/`rem`/`remu` 清零）；
+     - 总周期降至 **`15.704B`**（`15,703,684,672`，较 O5 `-93.57M`），`jacobi-stencil` 降 `-72.28M`（`-3.40%`）新反超 Rust（6/13 反超），几何平均提升至 **`0.9572`**。
+
+- **O7：控制流布局、循环反转与后端基本功（规划中）**
+  1. **分支反转消 `j` + 冷退出块后置**（`src/codegen/emit.cpp` / MIR 布局）：遇到 `bCC L_next; j L_other` 且下一块即为 `L_next` 时反转为 `b!CC L_other` 删除 `j`，并将非循环冷出口块后置。
+  2. **循环反转 `Loop Rotation`**（`src/opt/loop_rotate.cpp`）：将 `while` 转为 `if + do-while`，在 preheader 复制条件 guard，使 latch 末尾直接条件回跳，消灭全套 13 题热点循环末尾的 `j header`。
+  3. **MIR 循环不变 `Li` 外提**：按 MIR 循环深度将循环内重复物化的 32 位大常数（如 `2146121005`、`-2073254261`、`1664525`、`1013904223`）外提到 preheader，同时评估寄存器压力避免诱发溢出。
+  4. **LinearScan 拷贝合并 Hint**（`src/codegen/regalloc.cpp`）：为 `Mv dst, src` 记录寄存器偏好 hint，分配时若首选寄存器空闲则优先复用，消除 `scalar-optimization` / `integer-mixing` / `loop-state-merges` 循环末尾的冗余 `mv`。
+
+- **O8：纯菱形无分支化 `If-Conversion`（规划中）**
+  1. **IR 扩展与 `If-Conversion`**（`include/ir/ir.hpp`、`src/ir/printer.cpp`、`src/opt/if_convert.cpp`）：新增 `Opcode::Select` 并支持打印 LLVM `select i1`（继续直通 Clang Verifier）；将无副作用、无访存、无调用、无除模且满足代价阈值的纯算术菱形 `CondBr + Phi`（含短接 `||`/`&&` 布尔菱形）转换为 `Select`。
+  2. **后端无分支掩码降级**（`src/codegen/isel.cpp`）：一般形式降级为 `sub mask, zero, cond; xor tmp, a, b; and tmp, tmp, mask; xor dst, b, tmp`（4 周期替代 `beq + j + mv` 13 周期）；特化 `select(cond, x + c, x)` 仅需 3 周期（直接命中 `integer-mixing`）。
+
+- **O9：访存转发、递归叶子快路径去压栈、热点循环展开与封版验收（规划中）**
+  1. **块内 `Store->Load` / `Load->Load` 转发**（`src/opt/local_mem.cpp`）：在同一基本块内、中间无其他潜在别名 `Store`/`Call` 时，将同指针 `Load` 直接替换为最近一次写入或读取的值，消除 `recursive-heap-tree` 约 314 万次冗余读（`-201M` 周期）。
+  2. **递归叶子早退快路径去压栈**（Shrink-Wrapping / 冷递归体分离）：将不含 `Call` 的入口早退路径与含 `Call` 的递归慢路径分离，使 `recursive-heap-tree`（`visit`）与 `live-state-calls`（`visit`）的 50% 叶子调用不再无条件保存恢复 `ra` 与 `s*` 寄存器。
+  3. **热点循环展开**（`src/opt/loop_unroll.cpp`）：在 `Loop Rotation` + `If-Conversion` 之后，对小定长循环完全展开（如 `graph-bfs` 内层 `while j < 8`）及单块纯计数热循环做 2×/4× 展开，进一步削减回边 `blt` 10 周期开销。
+  4. **专项测试与封版验收**：编写覆盖核心优化与边界条件的自定义测试集（放于 `tests/custom/opt/`），涵盖全边界常量除模、纯菱形无分支化边界、8 路旋转 `Phi`、含 `rx.rt.equal` 与大结构体嵌套数组切片、递归叶子快路径正确性；在 GCC（Linux OJ 环境 / `-Wall -Wextra -Wpedantic`）与本地 Clang 上 0 警告构建，对齐 [config.mk](../config.mk) 与 CI 工作流，完成全量回归并固化最终周期演进记录。
 
 ---
 
@@ -296,26 +320,26 @@ make test STAGE=optimization
 
 下表实时记录每个里程碑在 `official:optimization`（13 题 / 39 组 I/O）上的实测周期数据（**统一单位：`B` = $10^9$ 周期，固定保留 3 位小数，精确到 `1M` 周期**，便于纵向小数点对齐对比）；`Rust min` 为本地使用 `rustc 1.98.1 (48a229cea 2026-09-01)` 配合仓库官方 [crates/rx](../crates/rx/Cargo.toml) 基准桩在 `opt-level = 1, 2, 3, s, z` 下逐题取通过且最低总周期的实测基线（与 OJ 计分规则一致）：
 
-| 用例 / 指标 | `Rust min` | M3 `SpillAll` | M4 `LinearScan` | O1 (`mem2reg`) | O2 (基础标量) | O3 (`Inline`/`SROA`) | O4 (`GVN`/`LICM`) | O5 (RA/访存/乘优化) | O6 (除模/`TRE`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `loop-state-merges` | 0.290 (`Oz`) | 59.426 | 15.246 | 8.668 | 6.823 | 0.365 | 0.365 | — | — |
-| `jacobi-stencil` | 2.059 (`O3`) | 74.404 | 14.130 | 10.508 | 10.459 | 3.846 | 3.266 | — | — |
-| `merge-sort` | 3.936 (`O3`) | 43.066 | 10.502 | 5.649 | 5.436 | 3.241 | 3.232 | — | — |
-| `scalar-optimization` | 0.073 (`O3`) | 38.571 | 8.210 | 6.105 | 5.806 | 0.141 | 0.103 | — | — |
-| `integer-mixing` | 0.116 (`O2`) | 32.381 | 7.251 | 1.090 | 1.057 | 0.170 | 0.170 | — | — |
-| `graph-bfs` | 1.355 (`O3`) | 31.413 | 6.978 | 2.928 | 2.769 | 2.303 | 2.245 | — | — |
-| `matrix-multiply` | 1.088 (`O2`) | 29.918 | 6.937 | 2.099 | 2.082 | 3.101 | 2.677 | — | — |
-| `floyd-warshall` | 1.070 (`Os`) | 28.388 | 6.360 | 2.622 | 2.613 | 2.210 | 1.290 | — | — |
-| `recursive-heap-tree` | 3.286 (`O2`) | 24.382 | 6.236 | 3.846 | 3.836 | 3.809 | 3.796 | — | — |
-| `knapsack` | 1.081 (`O3`) | 24.715 | 5.815 | 2.007 | 1.999 | 1.061 | 1.054 | — | — |
-| `prime-sieve` | 0.735 (`Os`) | 16.546 | 5.285 | 3.357 | 3.159 | 0.540 | 0.540 | — | — |
-| `large-control-flow` | 0.044 (`Os`) | 8.394 | 1.646 | 0.869 | 0.863 | 0.049 | 0.049 | — | — |
-| `live-state-calls` | 0.828 (`Os`) | 5.413 | 1.508 | 1.399 | 1.398 | 1.398 | 1.301 | — | — |
-| **39 组 I/O 合计 (B)** | **15.958** | **417.016** | **96.104** | **51.146** | **48.300** | **22.232** | **20.089** | **待实测** | **待实测** |
-| **相对 M4 提速** | 6.02× | 0.23× | **1.00×** | **1.88×** | **1.99×** | **4.32×** | **4.78×** | — | — |
-| **对标 Rust 几何平均得分** | **1.0000** | **0.0243** | **0.1031** | **0.2115** | **0.2199** | **0.7091** | **0.7825** | — | — |
+| 用例 / 指标 | `Rust min` | M3 `SpillAll` | M4 `LinearScan` | O1 (`mem2reg`) | O2 (基础标量) | O3 (`Inline`/`SROA`) | O4 (`GVN`/`LICM`) | O5 (RA/访存/乘优化) | O6 (除模) | O7 (布局/反转/合并) | O8 (`If-Conversion`) | O9 (访存/快路径/展开) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `loop-state-merges` | 0.290 (`Oz`) | 59.426 | 15.246 | 8.668 | 6.823 | 0.365 | 0.365 | 0.361 | 0.361 | — | — | — |
+| `jacobi-stencil` | 2.059 (`O3`) | 74.404 | 14.130 | 10.508 | 10.459 | 3.846 | 3.266 | 2.127 | 2.054 | — | — | — |
+| `merge-sort` | 3.936 (`O3`) | 43.066 | 10.502 | 5.649 | 5.436 | 3.241 | 3.232 | 3.219 | 3.215 | — | — | — |
+| `scalar-optimization` | 0.073 (`O3`) | 38.571 | 8.210 | 6.105 | 5.806 | 0.141 | 0.103 | 0.088 | 0.088 | — | — | — |
+| `integer-mixing` | 0.116 (`O2`) | 32.381 | 7.251 | 1.090 | 1.057 | 0.170 | 0.170 | 0.170 | 0.170 | — | — | — |
+| `graph-bfs` | 1.355 (`O3`) | 31.413 | 6.978 | 2.928 | 2.769 | 2.303 | 2.245 | 1.436 | 1.436 | — | — | — |
+| `matrix-multiply` | 1.088 (`O2`) | 29.918 | 6.937 | 2.099 | 2.082 | 3.101 | 2.677 | 1.076 | 1.075 | — | — | — |
+| `floyd-warshall` | 1.070 (`Os`) | 28.388 | 6.360 | 2.622 | 2.613 | 2.210 | 1.290 | 1.003 | 1.002 | — | — | — |
+| `recursive-heap-tree` | 3.286 (`O2`) | 24.382 | 6.236 | 3.846 | 3.836 | 3.809 | 3.796 | 3.761 | 3.745 | — | — | — |
+| `knapsack` | 1.081 (`O3`) | 24.715 | 5.815 | 2.007 | 1.999 | 1.061 | 1.054 | 1.054 | 1.054 | — | — | — |
+| `prime-sieve` | 0.735 (`Os`) | 16.546 | 5.285 | 3.357 | 3.159 | 0.540 | 0.540 | 0.540 | 0.540 | — | — | — |
+| `large-control-flow` | 0.044 (`Os`) | 8.394 | 1.646 | 0.869 | 0.863 | 0.049 | 0.049 | 0.049 | 0.049 | — | — | — |
+| `live-state-calls` | 0.828 (`Os`) | 5.413 | 1.508 | 1.399 | 1.398 | 1.398 | 1.301 | 0.913 | 0.913 | — | — | — |
+| **39 组 I/O 合计 (B)** | **15.958** | **417.016** | **96.104** | **51.146** | **48.300** | **22.232** | **20.089** | **15.797** | **15.704** | **待实测** | **待实测** | **待实测** |
+| **相对 M4 提速** | 6.02× | 0.23× | **1.00×** | **1.88×** | **1.99×** | **4.32×** | **4.78×** | **6.08×** | **6.12×** | — | — | — |
+| **对标 Rust 几何平均得分** | **1.0000** | **0.0243** | **0.1031** | **0.2115** | **0.2199** | **0.7091** | **0.7825** | **0.9542** | **0.9572** | — | — | — |
 
-> 精确总周期留档（39 组 I/O 合计）：`Rust min` `15,957,650,487` ｜ M3 `417,015,830,630` ｜ M4 `96,104,224,531` ｜ O1 `51,145,921,125` ｜ O2 `48,299,840,169` ｜ O3 `22,232,408,751` ｜ O4 `20,089,238,545`。
+> 精确总周期留档（39 组 I/O 合计）：`Rust min` `15,957,650,487` ｜ M3 `417,015,830,630` ｜ M4 `96,104,224,531` ｜ O1 `51,145,921,125` ｜ O2 `48,299,840,169` ｜ O3 `22,232,408,751` ｜ O4 `20,089,238,545` ｜ O5 `15,797,253,144` ｜ O6 `15,703,684,672`。
 
 ---
 
@@ -339,6 +363,9 @@ make test STAGE=optimization
 - [x] 必选 #3 死代码消除与 #4 常量传播（SCCP）通过单测与全量回归（O2）。
 - [x] 必选 #2 函数内联（含 `rx.rt.equal.*` 与膨胀控制）与 `SROA`（小 `memmove` 展开 + 扁平结构体拆槽）落地并触发多轮 `mem2reg`/O2 收敛（O3）。
 - [x] `GVN`（支配树前序 `CSE`）与自然循环检测（`LoopInfo`）+ 纯指令 `LICM` 落地（O4）。
-- [ ] 必选 #1 寄存器分配升级（循环深度加权、`IncomingArg` 栈槽复用 / 活跃空洞或 IRC）与后端访存偏移折叠、廉价常数乘落地（O5）。
-- [ ] 必选 #6 除法模数优化（`±2^k` + `mulh`/`mulhu` 魔数乘法，覆盖全符号与边界）与必选 #5 尾递归优化（`TRE`，十万级深度不爆栈）落地（O6）。
-- [ ] 全部回归全绿：`scripts/test_ast.py`（700/700）、`STAGE=semantic`（239/239）、`STAGE=ir`（60/60）、`STAGE=codegen`（60/60，含 `oj/Makefile`）、`STAGE=optimization`（13/13）及自建优化专项测试，且 Clang/GCC 双工具链零警告（O6）。
+- [x] 必选 #1 寄存器分配升级（循环深度加权、`IncomingArg` 栈槽复用、块内 `t0`/`t1` 缓存）与后端访存偏移折叠、廉价常数乘、`ICmp` 窥孔落地（O5）。
+- [x] 除法模数优化（`±2^k` + `mulh`/`mulhu` 魔数乘法，覆盖全符号、`d == 0` 与 11,040 次全边界实测）落地（O6）。
+- [ ] 控制流布局（分支反转消 `j` + 冷块后置）、`Loop Rotation`、MIR 循环不变 `Li` 外提与 LinearScan 拷贝合并 Hint 落地（O7）。
+- [ ] 纯菱形无分支化（IR `Opcode::Select` + `If-Conversion` + 后端无分支掩码降级）落地（O8）。
+- [ ] 块内 `Store->Load` 转发、递归叶子快路径去压栈（Shrink-Wrapping / 冷递归体分离）与热点循环展开落地（O9）。
+- [ ] 全部回归全绿：`scripts/test_ast.py`（700/700）、`STAGE=semantic`（239/239）、`STAGE=ir`（60/60）、`STAGE=codegen`（60/60，含 `oj/Makefile`）、`STAGE=optimization`（13/13）及自建优化专项测试，且 Clang/GCC 双工具链零警告（O9）。

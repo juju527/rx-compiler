@@ -17,7 +17,7 @@ namespace {
 const char* opcodeName(MOpcode op) {
     static constexpr const char* kNames[] = {
         "add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and",
-        "mul", "div", "divu", "rem", "remu",
+        "mul", "mulh", "mulhu", "div", "divu", "rem", "remu",
         "addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai",
         "mv", "seqz", "snez",
         "lui", "li", "la", nullptr, nullptr,
@@ -78,7 +78,7 @@ void emitInstruction(const MInstruction& inst, std::ostream& out) {
     switch (inst.opcode) {
         case MOpcode::Add: case MOpcode::Sub: case MOpcode::Sll: case MOpcode::Slt: case MOpcode::Sltu:
         case MOpcode::Xor: case MOpcode::Srl: case MOpcode::Sra: case MOpcode::Or: case MOpcode::And:
-        case MOpcode::Mul: case MOpcode::Div: case MOpcode::Divu: case MOpcode::Rem: case MOpcode::Remu:
+        case MOpcode::Mul: case MOpcode::Mulh: case MOpcode::Mulhu: case MOpcode::Div: case MOpcode::Divu: case MOpcode::Rem: case MOpcode::Remu:
             requireOperands(inst, 3);
             out << "  " << name << ' ' << regText(inst.operands[0]) << ", "
                 << regText(inst.operands[1]) << ", " << regText(inst.operands[2]) << '\n';
@@ -216,7 +216,7 @@ int64_t estimateInstBytes(MOpcode op) {
             return 8;
         case MOpcode::Add: case MOpcode::Sub: case MOpcode::Sll: case MOpcode::Slt: case MOpcode::Sltu:
         case MOpcode::Xor: case MOpcode::Srl: case MOpcode::Sra: case MOpcode::Or: case MOpcode::And:
-        case MOpcode::Mul: case MOpcode::Div: case MOpcode::Divu: case MOpcode::Rem: case MOpcode::Remu:
+        case MOpcode::Mul: case MOpcode::Mulh: case MOpcode::Mulhu: case MOpcode::Div: case MOpcode::Divu: case MOpcode::Rem: case MOpcode::Remu:
         case MOpcode::Addi: case MOpcode::Slti: case MOpcode::Sltiu: case MOpcode::Xori: case MOpcode::Ori: case MOpcode::Andi:
         case MOpcode::Slli: case MOpcode::Srli: case MOpcode::Srai:
         case MOpcode::Mv: case MOpcode::Seqz: case MOpcode::Snez:
